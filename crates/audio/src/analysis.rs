@@ -6,6 +6,7 @@
 //! The analyses observe the effect; none changes what it sounds like.
 
 pub mod analyzer;
+pub mod key;
 
 use crate::Processor;
 use crate::biquad::flush;
@@ -34,10 +35,17 @@ pub fn history_level(v: f32) -> f32 {
     }
 }
 
+/// A module setting key, like `instrument::KEY_LEARN`: its panel shows the module's analysis for the next `value`
+/// seconds ([`crate::AudioEffect::watch`]). The rack sends it each frame a card shows its analysis (#183, #184).
+pub const WATCH: u32 = u32::MAX - 1;
+
 /// An effect's analysis: its type's state and the slab it publishes.
 pub(crate) struct Probe {
     kind: Kind,
     slab: Vec<f32>,
+    /// A panel shows it ([`crate::AudioEffect::watch`]). Unwatched only the Analyzer's loudness runs on: its
+    /// integrated loudness and range need every block. The rest of what the panels draw is theirs alone.
+    pub(crate) watched: bool,
 }
 
 enum Kind {
@@ -104,6 +112,7 @@ impl Probe {
         let mut probe = Self {
             kind,
             slab: vec![0.0; len],
+            watched: true,
         };
         probe.reset();
         probe
@@ -156,6 +165,12 @@ impl Probe {
         playing: bool,
     ) {
         let slab = &mut self.slab[..];
+        if !self.watched {
+            if let Kind::Analyzer(analyzer) = &mut self.kind {
+                analyzer.frame(slab, input, false);
+            }
+            return;
+        }
         match (&mut self.kind, processor) {
             (Kind::Limiter(history), Processor::LookaheadLimiter(limiter)) => {
                 let gain = limiter.input_gain;
@@ -187,7 +202,7 @@ impl Probe {
             (Kind::TapeStop(theta), Processor::TapeStop(state)) if playing => {
                 *theta = (*theta - 0.005 * f64::from(state.playback_speed())).rem_euclid(360.0);
             }
-            (Kind::Analyzer(analyzer), _) => analyzer.frame(slab, input),
+            (Kind::Analyzer(analyzer), _) => analyzer.frame(slab, input, true),
             (Kind::Tuner(detector), _) => {
                 if let Some(hz) = detector.frame(0.5 * (input.0 + input.1)) {
                     slab[0] = (slab[0] + 1.0) % UPDATES;
@@ -200,6 +215,9 @@ impl Probe {
 
     /// The end of a block: the values the effect holds in its state.
     pub(crate) fn block(&mut self, processor: &Processor) {
+        if !self.watched {
+            return;
+        }
         let slab = &mut self.slab[..];
         match (&mut self.kind, processor) {
             (Kind::Gate, Processor::Gate(gate)) => slab.copy_from_slice(&gate.level_db),
@@ -1374,6 +1392,29 @@ mod tests {
             "{}",
             analyzer::CORRELATIONS
         );
+    }
+
+    #[test]
+    fn unwatched_only_the_analyzers_loudness_runs() {
+        // #183, #184: while no panel shows them the pitch detectors and the other views rest; the Analyzer's integrated
+        // loudness and range still need every block. A watch lasts its seconds of audio.
+        let (mut tuner, mut analyzer) = (effect(24, &[]), effect(26, &[]));
+        for effect in [&mut tuner, &mut analyzer] {
+            effect.watch(0.0);
+            run(effect, 48_000, true, sine(220.0, 0.5));
+        }
+        assert_eq!(super::tuner(tuner.analysis()).unwrap(), (0, 0.0));
+        let view = super::analyzer(analyzer.analysis()).unwrap();
+        assert!(view.spectrum.iter().all(|&v| v == analyzer::FLOOR));
+        assert!(view.pitch.iter().all(|&hz| hz == 0.0));
+        assert!(view.integrated.is_some());
+        // Watched for 0.5 s, the Tuner reads the tone, then rests again.
+        tuner.watch(0.5);
+        run(&mut tuner, 24_000, true, sine(220.0, 0.5));
+        let (updates, hz) = super::tuner(tuner.analysis()).unwrap();
+        assert!(updates > 10 && near(hz, 220.0, 1.0), "{updates} {hz}");
+        run(&mut tuner, 24_000, true, sine(220.0, 0.5));
+        assert_eq!(super::tuner(tuner.analysis()).unwrap().0, updates);
     }
 
     #[test]

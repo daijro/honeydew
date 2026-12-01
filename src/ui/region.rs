@@ -103,6 +103,8 @@ pub enum RegionOp {
     FadeOut,
     /// The playlist's own last item (#80): the range's song section, in its dialog ([`crate::ui::sections`]).
     Section,
+    /// A Honeydew addition (#162, #206): the audio clip editor's key of the range, on a page of its own.
+    DetectKey,
 }
 
 impl RegionOp {
@@ -149,7 +151,8 @@ pub fn items(
 
 /// The audio clip editor's region menu for `range` with the playhead at tick `playhead`: column 0 `Deselect`, `Insert
 /// silence`, `Duplicate`, `Copy to playhead`, `Move to playhead`, `Clear`, `Delete space`, `Trim selection`; column 1
-/// `Normalize`, `Fade In`, `Fade Out`. The playhead items are enabled as in [`items`].
+/// `Normalize`, `Fade In`, `Fade Out`, `Detect key` (a Honeydew addition, #162, #206). The playhead items are enabled as in
+/// [`items`].
 pub fn audio_items(range: TimeRange, playhead: Option<f64>) -> Vec<PopupItem<RegionOp>> {
     use RegionOp::*;
     let cols: [&[(RegionOp, &'static str)]; 2] = [
@@ -167,6 +170,7 @@ pub fn audio_items(range: TimeRange, playhead: Option<f64>) -> Vec<PopupItem<Reg
             (Normalize, "Normalize"),
             (FadeIn, "Fade In"),
             (FadeOut, "Fade Out"),
+            (DetectKey, "Detect key"),
         ],
     ];
     let outside = playhead.is_some_and(|p| !range.contains(p));
@@ -368,7 +372,8 @@ fn apply<T: Item>(items: &mut Vec<T>, op: RegionOp, range: TimeRange, playhead: 
         | RegionOp::Normalize
         | RegionOp::FadeIn
         | RegionOp::FadeOut
-        | RegionOp::Section => {}
+        | RegionOp::Section
+        | RegionOp::DetectKey => {}
     }
 }
 

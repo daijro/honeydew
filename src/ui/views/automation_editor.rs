@@ -75,5 +75,8 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
     if out.dropped.is_some() {
         app.seek = out.dropped;
     }
+    if out.copied {
+        app.files.flash(crate::ui::clips::COPIED);
+    }
     None
 }

@@ -152,6 +152,30 @@ fn minisynth_starts_a_retriggered_voice_at_its_own_pitch() {
     );
 }
 
+/// MiniSynth MONO (#201, a Honeydew change): the next note glides from the pitch a slide reached, not from the key
+/// under the slide, so a note on the slid-to pitch starts there instead of jumping back an octave.
+#[test]
+fn minisynth_glides_on_from_where_a_slide_left_the_pitch() {
+    let mono = || {
+        let mut synth = MiniSynth::new(RATE).unwrap();
+        synth.set_parameter(1, 0.5).unwrap();
+        // The slowest glide: about 0.3 s to settle.
+        synth.set_parameter(3, 1.0).unwrap();
+        synth
+    };
+    let plain: &mut dyn Instrument = &mut mono();
+    plain.note_on(69, 1.0, 0.5);
+    let (rate, ..) = settled(plain);
+    let slid: &mut dyn Instrument = &mut mono();
+    slid.note_on(57, 1.0, 0.5);
+    slid.set_slide(12.0, 0.0, 0.0);
+    render(slid, 4800);
+    slid.note_on(69, 1.0, 0.5);
+    let (left, _) = render(slid, 1920);
+    let start = crossings(&left[480..]);
+    assert!((start / rate - 1.0).abs() < 0.1, "{start} / {rate}");
+}
+
 #[test]
 fn the_transistor_bass_ignores_slides() {
     let (mut plain, mut slid) = (TransistorBass::new(RATE), TransistorBass::new(RATE));

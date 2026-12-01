@@ -449,7 +449,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Signalsmith Stretch (Lemon Sampler's time stretching, desktop and Android)
+## Signalsmith Stretch (time stretching and pitch shifting: synced audio clips, drum pads and Lemon Sampler; desktop and phones)
 
 - Source: the `signalsmith-stretch` 0.1.3 crate from crates.io (<https://github.com/colinmarc/signalsmith-stretch-rs>,
   Copyright 2024 Colin Marc) and the Signalsmith Stretch library it compiles (Copyright (c) 2022 Geraint Luff /

@@ -25,6 +25,8 @@ rm -f sounds/honeydew-sounds.zip.[0-9][0-9][0-9]
 mv "$pkg"/honeydew-sounds.zip.[0-9][0-9][0-9] sounds/
 # The release the app is built with: it warns when the installed library is older.
 echo "$v" > sounds/release.txt
+# Its size in MB as the apps install it (no web packs): Android's download question says it (#190).
+find content-out -type f ! -name '*.gz' -exec cat {} + | wc -c | awk '{ printf "%d\n", ($1 + 999999) / 1000000 }' > sounds/size.txt
 rm -rf "$pkg"
 files=(target/honeydew-sounds.zip)
 if [ "${2:-}" = --web ]; then
@@ -32,4 +34,4 @@ if [ "${2:-}" = --web ]; then
     files+=("${CARGO_TARGET_DIR:-target}/honeydew-web-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1).zip")
 fi
 ls -lh "${files[@]}"
-echo "Commit sounds/ (the parts and release.txt) with the content changes; tagged releases include them in the full downloads."
+echo "Commit sounds/ (the parts, release.txt and size.txt) with the content changes; tagged releases include them in the full downloads."

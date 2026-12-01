@@ -158,6 +158,12 @@ pub fn buffer_mode(sound_mode: u8, low_latency: u8) -> BufferMode {
     })
 }
 
+/// Android's Sound mode (0.5.6): LOW LATENCY (1) opens the streams from now on in AAudio's low-latency mode,
+/// STABLE (0) in its normal one, as 0.5.3 did ([`honeydew_audio::device::set_low_latency`]).
+fn performance_mode(sound_mode: u8) {
+    honeydew_audio::device::set_low_latency(cfg!(target_os = "android") && sound_mode == 1);
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many warnings this thread logged, for the tests.
@@ -210,6 +216,7 @@ pub struct AudioLink {
     metronome_flag: Option<(bool, f32)>,
     /// Effective desktop multi-core setting; new renderers receive it too.
     multi_core: bool,
+    /// The chase notes setting (`playTruncatedNotes`); new renderers receive it too.
     truncated_notes: bool,
     /// The beats of the count-in last sent (`AudioCommand::CountIn`), armed or running, until Stop, `CountIn(0)` or
     /// a poll that sees it end: a new engine counts in again before it plays.
@@ -265,12 +272,14 @@ impl AudioLink {
         }
     }
 
+    /// Chase notes (PR #199): the running renderer from its next callback, and every renderer after it
+    /// ([`Self::resend_metronome`], an edit's engine).
     pub fn set_truncated_notes(&mut self, on: bool) {
-    if self.truncated_notes != on {
-        self.truncated_notes = on;
-        self.send(AudioCommand::SetTruncatedNotes(on));
+        if self.truncated_notes != on {
+            self.truncated_notes = on;
+            self.send(AudioCommand::SetTruncatedNotes(on));
+        }
     }
-}
 
     /// The song the last engine was built from.
     #[cfg(test)]
@@ -661,6 +670,7 @@ impl AudioLink {
             return;
         }
         self.sound_mode = sound_mode;
+        performance_mode(sound_mode);
         let mode = self.buffer_mode();
         let Some(sink) = &mut self.sink else { return };
         self.seeking = None;
@@ -692,16 +702,21 @@ impl AudioLink {
 
     pub fn set_sound_mode_preference(&mut self, sound_mode: u8) {
         self.sound_mode = sound_mode;
+        performance_mode(sound_mode);
     }
 
     fn buffer_mode(&self) -> BufferMode {
         buffer_mode(self.sound_mode, self.low_latency)
     }
 
-    /// The multicore choice, metronome and its flag for a fresh renderer.
+    /// The multicore choice, chase notes, metronome and its flag for a fresh renderer.
     fn resend_metronome(&mut self) {
         if self.multi_core {
             self.send(AudioCommand::SetMultiCore(true));
+        }
+        // Engines start with it off.
+        if self.truncated_notes {
+            self.send(AudioCommand::SetTruncatedNotes(true));
         }
         if let Some((on, click, level)) = self.metronome {
             self.send(AudioCommand::Metronome { on, click, level });
@@ -1059,6 +1074,7 @@ pub(crate) mod testing {
             }
             AudioCommand::MetronomeFlag { on, level } => format!("MetronomeFlag {on} {level:.3}"),
             AudioCommand::SetMultiCore(on) => format!("SetMultiCore {on}"),
+            AudioCommand::SetTruncatedNotes(on) => format!("SetTruncatedNotes {on}"),
             AudioCommand::Ping(id) => format!("Ping {id}"),
             AudioCommand::LiveLane { channel, notes } => format!("LiveLane {channel} {notes}"),
             AudioCommand::Preview(Some((data, from))) => {
@@ -1108,7 +1124,9 @@ pub(crate) mod testing {
                 }
                 (AudioCommand::Play, Some(engine)) => engine.play(),
                 (AudioCommand::SetMultiCore(on), Some(engine)) => engine.set_multi_core(on),
-                (AudioCommand::SetTruncatedNotes(on), Some(engine)) => engine.set_truncated_notes(on),
+                (AudioCommand::SetTruncatedNotes(on), Some(engine)) => {
+                    engine.set_truncated_notes(on)
+                }
                 (AudioCommand::Stop, Some(engine)) => engine.stop(),
                 (AudioCommand::Seek(tick), Some(engine)) => engine.seek(tick),
                 (AudioCommand::ResetSound, Some(engine)) => engine.reset_sound(),
@@ -1297,6 +1315,23 @@ mod tests {
         assert_eq!(rec.take(), ["SetMultiCore true"]);
         fresh(&mut link, &Song::default(), false, 0);
         assert_eq!(rec.take(), ["ReplaceSong", "SetMultiCore true"]);
+    }
+
+    /// PR #199: chase notes chosen before the output opens (a saved setting at startup) reach its first engine, and
+    /// every new song's engine gets the choice again.
+    #[test]
+    fn chase_notes_reach_the_first_engine_and_each_new_songs() {
+        let rec = Recorder::default();
+        let mut link = AudioLink::default();
+        link.set_truncated_notes(true);
+        link.start(&Song::default(), false, &|_| None, |_, _| rec.sink());
+        assert_eq!(rec.take(), ["SetTruncatedNotes true"]);
+        fresh(&mut link, &Song::default(), false, 0);
+        assert_eq!(rec.take(), ["ReplaceSong", "SetTruncatedNotes true"]);
+        link.set_truncated_notes(false);
+        assert_eq!(rec.take(), ["SetTruncatedNotes false"]);
+        fresh(&mut link, &Song::default(), false, 0);
+        assert_eq!(rec.take(), ["ReplaceSong"]);
     }
 
     #[test]

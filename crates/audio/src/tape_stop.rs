@@ -174,6 +174,11 @@ impl TapeStopState {
         output
     }
 
+    /// The ring's length in frames: the longest it can play back what went in.
+    pub fn ring_len(&self) -> usize {
+        self.left.len()
+    }
+
     pub fn playback_speed(&self) -> f32 {
         let warp = 2.0 * self.params[6] - 1.0;
         let curve = if warp.abs() < 0.005 {

@@ -2426,3 +2426,52 @@ fn the_built_in_lemon_effects_render_keyed_and_with_the_transport_without_alloca
         "the counted render: {energy}"
     );
 }
+
+/// Chase notes on (PR #199): loop wraps over a long song, each starting the long note that spans the loop start, and
+/// seeks that start notes after replaying from a checkpoint allocate nothing on the audio thread.
+#[test]
+fn chase_notes_at_loop_wraps_and_seeks_do_not_allocate() {
+    let mut song = Song {
+        tempo_bpm: 120.0,
+        // One beat, past the first checkpoints.
+        play_loop: Some((2500 * 128, 2501 * 128)),
+        ..Song::default()
+    };
+    song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+    let note = |beat: u32, len_beats, key| Event::Note {
+        pos: beat * 128,
+        len_beats,
+        key,
+        velocity: Event::DEFAULT_VELOCITY,
+        pan: Event::DEFAULT_PAN,
+        slide: false,
+    };
+    let clip = song.channels[1].lanes[0].add_clip(0, 3000.0);
+    clip.events.push(note(0, 2999.0, 40));
+    clip.events
+        .extend((0..3000).map(|beat| note(beat, 0.5, 60 + (beat % 12) as u8)));
+    let mut engine = SongAudioEngine::new(&song, RATE).unwrap();
+    engine.set_truncated_notes(true);
+    engine.play();
+    let mut output = vec![0.0_f32; 4096 * 2];
+    // Warm-up: the first wrap (into the loop) and every block size.
+    for frames in BLOCKS {
+        engine.render(&mut output[..frames * 2], 2);
+    }
+    let mut energy = 0.0_f32;
+    let events = events_during(|| {
+        for seek in [None, Some(1200_u64), None, Some(2500)] {
+            if let Some(beat) = seek {
+                engine.seek(beat * 128 + 32);
+            }
+            // Three or four wraps.
+            for i in 0..90 {
+                let frames = BLOCKS[i % BLOCKS.len()];
+                engine.render(&mut output[..frames * 2], 2);
+                energy += output[..frames * 2].iter().map(|s| s * s).sum::<f32>();
+            }
+        }
+    });
+    assert_eq!(events, 0, "allocator calls on the audio thread");
+    assert!(energy > 0.0, "the counted render was silent");
+}

@@ -262,12 +262,15 @@ pub struct HoneydewApp {
     /// The audio editor's region op waiting to be saved (`app/audio_edit.rs`).
     audio_edit: Option<audio_edit::Pending>,
     /// The audio export rendering behind the busy screen (`app/export.rs`).
-    export: Option<crate::project_files::export::Job>,
+    export: Option<crate::project_files::export::Exporting>,
     /// `Restore demo songs` behind its loading screen (`app/demo_restore.rs`).
     demo_restore: Option<demo_restore::DemoRestore>,
     /// `Burn Notes to Track` behind its loading screen: the channel's id, and whether the screen has had its frame
     /// (`app/tracks.rs`).
     burn: Option<(i32, bool)>,
+    /// The start's last song behind its loading screen (#187, [`Self::start_up`]): whether the start is a fresh one,
+    /// and whether the screen has had its frame.
+    starting: Option<(bool, bool)>,
     /// MIDI input: the device link and the router (`app/midi.rs`).
     midi: midi::Midi,
     /// The song just loaded has audio files missing: [`MISSING_AUDIO`] shows once no other message does.
@@ -367,6 +370,7 @@ impl Default for HoneydewApp {
             export: None,
             demo_restore: None,
             burn: None,
+            starting: None,
             midi: Default::default(),
             missing_audio: false,
             warned_rate: None,
@@ -428,13 +432,8 @@ impl HoneydewApp {
             );
         }
         app.extract_demo_songs(cfg!(target_arch = "wasm32"));
-        // Before the questions a start may ask, which a song load closes.
-        app.restore_last_song(&cc.egui_ctx);
-        app.whats_new_at_start(fresh);
-        #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
-        app.sounds_at_start();
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-        app.updates_at_start();
+        // The last song and the start's questions, behind a loading screen from the first frame (#187).
+        app.begin_start(fresh);
         // Once per start, before the purge (whose end every move waits for): a folder of the songs folder named as a row
         // beside it (`My Songs/Demo Songs`) gets a free numbered name, so that it is listed, not hidden.
         if let Err(err) = crate::ui::main_menu::rename_shadowed_folders(&mut *app.files.library) {
@@ -466,7 +465,8 @@ impl HoneydewApp {
             ..Self::default()
         };
         app.audio.set_multi_core(app.settings.multi_core);
-        app.audio.set_truncated_notes(app.settings.play_truncated_notes);
+        app.audio
+            .set_truncated_notes(app.settings.play_truncated_notes);
         sample_cache::set_memory_limit(app.settings.sample_memory_limit);
         app.history.limit = history::set_size_limit(app.settings.version_size_limit);
         // The song the app starts with is created now (MET`created`).
@@ -501,6 +501,41 @@ impl HoneydewApp {
             Ok(()) => self.settings.demo_songs_version = settings::DEMO_SONGS_VERSION,
             Err(e) => eprintln!("{}: {e}", crate::content::DEMO_FOLDER),
         }
+    }
+
+    /// The loading screen's title at start ([`Self::begin_start`]).
+    const STARTING: &str = "Loading...";
+
+    /// Honeydew change (#187): the start shows [`Self::STARTING`]'s loading screen at once, and opens the last song
+    /// behind it ([`Self::start_up`]) instead of before its first frame, which froze on a big song. `fresh`: a first
+    /// start, which What's New knows.
+    fn begin_start(&mut self, fresh: bool) {
+        self.starting = Some((fresh, false));
+        let title = Self::STARTING.into();
+        self.navigate(Nav::Open(Overlay::Busy { title }));
+    }
+
+    /// After the screens, each frame of a start ([`Self::begin_start`]): its loading screen has a frame, then the last
+    /// song opens ([`Self::restore_last_song`]), the screen goes, and the start's questions come, after the song load,
+    /// which would close them.
+    fn start_up(&mut self, ctx: &egui::Context) {
+        let Some((fresh, shown)) = self.starting else {
+            return;
+        };
+        ctx.request_repaint();
+        if !shown {
+            self.starting = Some((fresh, true));
+            return;
+        }
+        self.starting = None;
+        self.restore_last_song(ctx);
+        let screen = |o: &Overlay| matches!(o, Overlay::Busy { title } if title == Self::STARTING);
+        self.nav.overlays.retain(|o| !screen(o));
+        self.whats_new_at_start(fresh);
+        #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
+        self.sounds_at_start();
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        self.updates_at_start();
     }
 
     /// Reopening the last song (#58): the song file open at the last exit ([`Settings::last_song`]) opens again, as its SONGS
@@ -568,7 +603,8 @@ impl HoneydewApp {
                 self.audio.set_multi_core(self.settings.multi_core);
             }
             if self.settings.play_truncated_notes != self.settings_saved.play_truncated_notes {
-                self.audio.set_truncated_notes(self.settings.play_truncated_notes);
+                self.audio
+                    .set_truncated_notes(self.settings.play_truncated_notes);
             }
             // The next loads plan with it.
             sample_cache::set_memory_limit(self.settings.sample_memory_limit);
@@ -758,8 +794,9 @@ impl HoneydewApp {
                 self.slots.keyboard_settings.editor = chord_editor;
                 let editor = &mut self.slots.drum_editor;
                 (editor.step.fold, editor.grid.fold) = folds;
-                // The clip selection, the timeline's scroll and the ruler's gesture belong to the old song too.
-                self.main_screen.clips = Default::default();
+                // The clip selection, the timeline's scroll and the ruler's gesture belong to the old song too; the clip
+                // clipboard stays (#208).
+                self.main_screen.clips.song_replaced();
                 self.main_screen.cancel_hold();
                 self.main_screen.region = Default::default();
                 self.main_screen.scroll_x = 0.0;
@@ -2202,7 +2239,7 @@ impl HoneydewApp {
         self.plugins_frame(ctx, snapshot.as_ref().map_or(0, |s| s.transport_tick));
         let was_playing = self.main_screen.playing;
         let was_recording = self.recording();
-        // A slice of the export under way, which stops the transport (`app/export.rs`).
+        // The export under way taken in, which stops the transport (`app/export.rs`).
         self.export_slice(ctx);
         // The latency calibration's test stops the transport and holds it.
         if matches!(self.calibration, Some(input::Calibrating::Running(_))) {
@@ -2845,12 +2882,14 @@ impl HoneydewApp {
         // `Import MIDI Tracks`: its file once read, and the dialog's `Import` (`app/tracks.rs`).
         self.midi_import(ctx, tick);
         self.export_started(ctx);
+        self.export_progress(ctx, &metrics);
         self.demo_restore(ctx);
         #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
         self.sounds(ctx, &metrics);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         self.updates();
         self.burn_notes(ctx, tick);
+        self.start_up(ctx);
         self.bundle_wait(ctx, tick);
         self.file_drop(ctx, &metrics, tick);
         self.quit(ctx);
@@ -2877,9 +2916,9 @@ impl HoneydewApp {
             );
             crate::ui::performance::overlay(ctx, &cx, self.now, work, p, at);
         }
-        // The song file the next start opens again.
+        // The song file the next start opens again; not the new song a start shows before it opens that (#187).
         let file = self.files.song_file().unwrap_or(std::path::Path::new(""));
-        if std::path::Path::new(&self.settings.last_song) != file {
+        if self.starting.is_none() && std::path::Path::new(&self.settings.last_song) != file {
             self.settings.last_song = file.to_string_lossy().into_owned();
         }
         // The recent state (#72): once the song's edits settle, and at once when the app leaves the screen.
@@ -2895,15 +2934,7 @@ impl HoneydewApp {
         self.keep_settings(ctx);
         // The playhead follows the audio, and a lit level meter falls to rest at the meters' release, stopped too (#41);
         // otherwise egui repaints only on input.
-        let lit = |s: &OutputSnapshot| {
-            (s.module_meters.iter()).any(|m| {
-                m.value
-                    .peak_left
-                    .max(m.value.peak_right)
-                    .max(m.value.input_peak)
-                    > 0.0
-            })
-        };
+        let lit = |s: &OutputSnapshot| s.module_meters.iter().any(|m| m.value.lit());
         // Issue #72: at rest, the audio can still move with no input to repaint for while a key sounds or for a while
         // after a command went to it (a meter lights up to the output's latency later): a frame every 50 ms then.
         let sent = self.audio.sent();

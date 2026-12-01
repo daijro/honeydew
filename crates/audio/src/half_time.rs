@@ -183,6 +183,11 @@ impl HalfTimeState {
         }
     }
 
+    /// The ring's length in frames: the longest it can play back what went in.
+    pub fn ring_len(&self) -> usize {
+        self.left.len()
+    }
+
     /// The block's tempo, and while the transport plays (`start_beat` ≥ 0) its place on the beat grid: a jump restarts
     /// the cycle there.
     pub fn prepare_block(&mut self, context: ProcessContext) {

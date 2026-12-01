@@ -383,34 +383,18 @@ impl Analyzer {
         x * self.gain
     }
 
-    /// One input frame.
-    pub(super) fn frame(&mut self, slab: &mut [f32], (l, r): (f32, f32)) {
+    /// One input frame; `shown` while a panel shows the module ([`super::Probe::watched`]), else only the loudness.
+    pub(super) fn frame(&mut self, slab: &mut [f32], (l, r): (f32, f32), shown: bool) {
         let (l, r) = (self.condition(0, l), self.condition(1, r));
         let mono = match self.source {
             0 => l,
             1 => r,
             _ => 0.5 * (l + r),
         };
-        // Spectrum.
-        self.ring[self.written] = mono;
-        self.written = (self.written + 1) % FFT;
-        self.filled |= self.written == 0;
-        self.since_fft += 1;
-        if self.since_fft >= FFT / 2 && self.filled {
-            self.since_fft = 0;
-            self.spectrum(&mut slab[SPECTRUM_AT..SPECTRUM_AT + BINS]);
-        }
-        // Oscilloscope.
-        self.low = self.low.min(mono);
-        self.high = self.high.max(mono);
-        self.in_bucket += 1;
-        if self.in_bucket == self.bucket {
-            let next = slab[SCOPE_AT] as usize % SCOPE;
-            slab[SCOPE_AT + 1 + 3 * next] = self.low;
-            slab[SCOPE_AT + 2 + 3 * next] = self.high;
-            slab[SCOPE_AT + 3 + 3 * next] = mono;
-            slab[SCOPE_AT] = ((next + 1) % SCOPE) as f32;
-            (self.in_bucket, self.low, self.high) = (0, f32::INFINITY, f32::NEG_INFINITY);
+        if shown {
+            self.views(slab, (l, r), mono);
+        } else {
+            self.pitch = 0.0;
         }
         // Loudness.
         let x = f64::from(mono);
@@ -432,6 +416,35 @@ impl Analyzer {
         let [shelf, high_pass] = &mut self.k;
         let weighted = high_pass.run(shelf.run(x));
         self.k_energy += 2.0 * weighted * weighted;
+        self.in_entry += 1;
+        if self.in_entry == self.entry {
+            self.entry_done(slab);
+        }
+    }
+
+    /// What a panel draws alone: the spectrum, the scope, the vectorscope, the interferometer and the pitch.
+    fn views(&mut self, slab: &mut [f32], (l, r): (f32, f32), mono: f32) {
+        // Spectrum.
+        self.ring[self.written] = mono;
+        self.written = (self.written + 1) % FFT;
+        self.filled |= self.written == 0;
+        self.since_fft += 1;
+        if self.since_fft >= FFT / 2 && self.filled {
+            self.since_fft = 0;
+            self.spectrum(&mut slab[SPECTRUM_AT..SPECTRUM_AT + BINS]);
+        }
+        // Oscilloscope.
+        self.low = self.low.min(mono);
+        self.high = self.high.max(mono);
+        self.in_bucket += 1;
+        if self.in_bucket == self.bucket {
+            let next = slab[SCOPE_AT] as usize % SCOPE;
+            slab[SCOPE_AT + 1 + 3 * next] = self.low;
+            slab[SCOPE_AT + 2 + 3 * next] = self.high;
+            slab[SCOPE_AT + 3 + 3 * next] = mono;
+            slab[SCOPE_AT] = ((next + 1) % SCOPE) as f32;
+            (self.in_bucket, self.low, self.high) = (0, f32::INFINITY, f32::NEG_INFINITY);
+        }
         // Vectorscope, interferometer, pitch.
         self.petal
             .frame(&mut slab[PETAL_AT..CORRELATION_AT], (l, r));
@@ -442,10 +455,6 @@ impl Analyzer {
         }
         if let Some(hz) = self.detector.frame(mono) {
             self.pitch = hz;
-        }
-        self.in_entry += 1;
-        if self.in_entry == self.entry {
-            self.entry_done(slab);
         }
     }
 
@@ -539,7 +548,7 @@ mod tests {
         let mut slab = vec![0.0; LEN];
         analyzer.reset(&mut slab);
         for _ in 0..3 * FFT + 7 {
-            analyzer.frame(&mut slab, (0.1, 0.1));
+            analyzer.frame(&mut slab, (0.1, 0.1), true);
             assert!(analyzer.written < FFT, "{}", analyzer.written);
             let detector = &analyzer.detector;
             assert!(

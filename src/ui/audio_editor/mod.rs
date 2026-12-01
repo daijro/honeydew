@@ -152,6 +152,8 @@ pub enum Action {
         range: TimeRange,
         playhead: u32,
     },
+    /// The floating row's `Copy` filled the clipboard and deselected: the host flashes [`crate::ui::clips::COPIED`].
+    Copied,
 }
 
 /// Where a sample sits on the content time axis.
@@ -396,7 +398,11 @@ pub fn apply(song: &mut Song, at: At, action: &Action) -> bool {
             clip.fit_loop(b);
             old_ratio != ratio || !synced || lengths(clip) != before
         }
-        Action::PlayLoop(_) | Action::SetPlayhead(_) | Action::Play | Action::Seek(_) => false,
+        Action::PlayLoop(_)
+        | Action::SetPlayhead(_)
+        | Action::Play
+        | Action::Seek(_)
+        | Action::Copied => false,
     }
 }
 
@@ -866,7 +872,7 @@ impl AudioEditor {
 
         // Over the grid: the floating row, `Paste`, the Snap button and its menu.
         self.row.covered = t.covered;
-        if let Some((new, sel)) = self.floating_row(ui, cx, &f, axis, &pts, max, boxing) {
+        if let Some((new, sel)) = self.floating_row(ui, cx, &f, axis, &pts, max, boxing, &mut out) {
             self.commit(at, key, new, sel, Anim::Wobble, now, &mut out);
         }
         if let Some((new, sel)) = self.paste_button(ui, cx, (&f, axis), &pts, max, snap) {
@@ -1307,7 +1313,8 @@ impl AudioEditor {
     }
 
     /// `Copy` and `Delete` over the point selection in a [`FloatingRow`] (waiting for a marquee). `Copy` fills the
-    /// clipboard; returns the points `Delete` leaves.
+    /// clipboard and deselects, with [`Action::Copied`] in `out` (a Honeydew addition, 0.5.6); returns the points `Delete`
+    /// leaves.
     #[allow(clippy::too_many_arguments)]
     fn floating_row(
         &mut self,
@@ -1318,6 +1325,7 @@ impl AudioEditor {
         pts: &[Point],
         max: u16,
         boxing: bool,
+        out: &mut Vec<Action>,
     ) -> Option<(Vec<Point>, Vec<bool>)> {
         let bx = self.sel_box(f, axis, pts, &self.sel, max);
         let handles: Vec<Rect> = self.scale_handle(bx, &self.sel, cx.m).into_iter().collect();
@@ -1342,6 +1350,8 @@ impl AudioEditor {
         ui.ctx().request_repaint();
         if i == 0 {
             set_clipboard(ui.ctx(), points::copy(pts, &self.sel, max));
+            self.sel.fill(false);
+            out.push(Action::Copied);
             return None;
         }
         let kept: Vec<Point> = (pts.iter().zip(&self.sel))

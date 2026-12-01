@@ -267,6 +267,11 @@ pub fn show(
     if actions.replace_song || created.is_some() || rewrote {
         app.song_edited(true);
     }
+    // A send's target name: that channel is current, and the open rack follows it (`HoneydewApp::rack_follows`).
+    let target = |id| app.song.channels.iter().position(|c| c.id == id);
+    if let Some(index) = actions.open_channel.and_then(target) {
+        *app.selected = index;
+    }
     // A copied plugin module, and a rack preset's, holds its plugin's state as it is now (#149).
     if let Some(mut copy) = actions.copy {
         crate::plugins::store_copy_states(channel_id, &mut copy);

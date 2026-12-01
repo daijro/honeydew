@@ -38,6 +38,9 @@ const ZIP_TOP: &str = "content/";
 /// The release of the sound library this app was built with, as its index records it (`tools/release-content.sh`
 /// writes the file).
 pub const SHIPPED_RELEASE: &str = include_str!("../../sounds/release.txt");
+/// That release's size in MB as the apps install it, the web packs left out (`tools/release-content.sh` writes the
+/// file): what Android's download question says (#190).
+pub const SHIPPED_MB: &str = include_str!("../../sounds/size.txt");
 
 /// Files by path: their size and CRC-32.
 type Manifest = BTreeMap<String, (u64, u32)>;
@@ -53,6 +56,23 @@ pub fn dir() -> Option<PathBuf> {
     }
     let folder = crate::ui::main_menu::library::SOUND_LIBRARY_FOLDER;
     Some(crate::ui::main_menu::app_data_dir()?.join(folder))
+}
+
+/// A Honeydew change (#190): removes the installed library ([`dir`]) for good, unless a sync or download is writing it; nothing to
+/// remove is no error. A song that plays its sounds finds them missing from then on.
+pub fn remove() -> io::Result<()> {
+    let _one = match ONE.try_lock() {
+        Ok(one) => one,
+        Err(std::sync::TryLockError::Poisoned(one)) => one.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(io::Error::other("It is being downloaded or installed."));
+        }
+    };
+    let Some(dir) = dir() else { return Ok(()) };
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
 }
 
 /// Whether this build is to fetch its sound library ([`download`]), `bundle` being the one in use: none is in the APK

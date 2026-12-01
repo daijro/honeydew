@@ -10,8 +10,8 @@
 //!   `@L@Online Content` fallback into it. The song keeps their paths, for the recipient's own copy, and the flash
 //!   says how many were left out. **MIDI** is [`smf_with`] the whole song, with its note effects applied per `Apply note
 //!   effects` ([`ProjectFiles::midi_note_effects`]). Both flash `Saved!`.
-//! - **Audio.** [`ProjectFiles::take_export`] hands the export to the app, which runs it as a [`Job`] in slices behind
-//!   the busy screen: `Rendering "<file>"` (pass 1, [`Render::step`], 1024-frame blocks), `Processing "<file>"`
+//! - **Audio.** [`ProjectFiles::take_export`] hands the export to the app, which runs it as a [`Job`] behind the busy
+//!   screen, on a worker thread ([`Exporting`], #198; the web in slices), with a progress bar: `Rendering "<file>"` (pass 1, [`Render::step`], 1024-frame blocks), `Processing "<file>"`
 //!   ([`Render::finish`]), then `Encoding "<file>"` (pass 2, [`Stream::step`]: the same audio rendered again and
 //!   processed), 1024 frames per push into a streaming encoder: 16-bit
 //!   [`WavWriter`] or 32-bit float WAV, 16- or 24-bit [`FlacEncoder`], 192 or 320 kbps [`Mp3Encoder`], Vorbis quality
@@ -44,6 +44,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+use eframe::egui;
 
 use honeydew_audio::flac_writer::FlacEncoder;
 use honeydew_audio::mp3_writer::Mp3Encoder;
@@ -719,10 +723,8 @@ impl Job {
                     mut stream,
                     mut encoder,
                 } => {
-                    // Pass 2: a block rendered, and pushed once a whole one is there.
-                    if let Some([left, right]) = stream.step() {
-                        encoder.push(left, right);
-                    }
+                    // The step after the last block ends the file, and drops the stream's engine where the job was
+                    // made ([`Self::runs_anywhere`]).
                     if stream.done() {
                         let bytes = encoder.finish();
                         return match self.split {
@@ -730,7 +732,15 @@ impl Job {
                             Some(_) => self.next_stem(Some(bytes)),
                         };
                     }
+                    // Pass 2: a block rendered, and pushed once a whole one is there.
+                    if let Some([left, right]) = stream.step() {
+                        encoder.push(left, right);
+                    }
+                    let ended = stream.done();
                     self.stage = Stage::Encoding { stream, encoder };
+                    if ended {
+                        return None;
+                    }
                 }
                 Stage::Done => {
                     let split = self.split.as_mut()?;
@@ -774,6 +784,40 @@ impl Job {
         }
     }
 
+    /// Whether the next [`Self::step`] may run on another thread than the one that made the job (#198): it renders pass
+    /// 1 or pass 2. Building or dropping an engine (plugins are hosted on the app's thread, [`crate::plugins`]), and
+    /// what ends a file or a stem, run there.
+    pub fn runs_anywhere(&self) -> bool {
+        match &self.stage {
+            Stage::Rendering(_) => true,
+            Stage::Encoding { stream, .. } => !stream.done(),
+            Stage::Processing(_) | Stage::Done => false,
+        }
+    }
+
+    /// How far the job is (#198): pass 1 is the first half of each file, pass 2 the second, and a split export's
+    /// stems share the whole.
+    pub fn progress(&self) -> Progress {
+        let split = self.split.as_deref();
+        let next = split.is_some_and(|split| split.at < split.stems.len());
+        let (pass, part) = match &self.stage {
+            Stage::Rendering(render) => (1, render.progress() / 2.0),
+            Stage::Processing(_) => (1, 0.5),
+            Stage::Encoding { stream, .. } => (2, 0.5 + stream.progress() / 2.0),
+            // Between stems: the next one renders next.
+            Stage::Done if next => (1, 0.0),
+            Stage::Done => (2, 1.0),
+        };
+        let done = match split {
+            Some(split) => (split.at as f32 + part) / split.stems.len() as f32,
+            None => part,
+        };
+        Progress {
+            pass,
+            done: done.min(1.0),
+        }
+    }
+
     /// The stem under way is done with `bytes` (`None`: it had no sound, and is skipped). A stem for the folder is
     /// handed over (the web keeps it for the archive) before the next one is built, at the next step, which also ends
     /// the job after the last.
@@ -788,6 +832,144 @@ impl Job {
             return None;
         }
         Some(Done::Stem(file, bytes))
+    }
+}
+
+/// How far an export is ([`Job::progress`]): the pass under way, 1 or 2, and the whole export's share done, 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Progress {
+    pub pass: u8,
+    pub done: f32,
+}
+
+/// Worker threads run exports, but on the web, which has none.
+const THREADS: bool = cfg!(not(target_arch = "wasm32"));
+/// How often a worker's progress is drawn.
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// An audio export under way in the app (Honeydew change, #198): its [`Job`] renders and encodes on a worker thread,
+/// flat out while the UI stays responsive, and comes back to the app's thread for the steps that must run there
+/// ([`Job::runs_anywhere`]). The web runs it all on its one thread, in slices.
+pub struct Exporting {
+    /// The job while it is here.
+    job: Option<Job>,
+    worker: Option<Worker>,
+    export: Export,
+    title: String,
+    progress: Progress,
+}
+
+/// What a worker sends: its progress after each slice, then the job back with what its last step ended with.
+enum Sent {
+    Progress(Progress),
+    Back(Box<Job>, Option<Done>),
+}
+
+/// A job away on its worker thread. Dropping it stops the worker and takes the job back first, so that its engines go
+/// here too.
+struct Worker {
+    sent: mpsc::Receiver<Sent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Worker {
+    /// `job` runs on a thread of its own, in slices, until it ends, needs the app's thread or is stopped. `ctx` draws
+    /// its progress.
+    fn spawn(mut job: Job, ctx: egui::Context) -> Self {
+        let (tx, sent) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let done = loop {
+                let done = job.step(&mut slice());
+                if done.is_some() || !job.runs_anywhere() || stopped.load(Ordering::Relaxed) {
+                    break done;
+                }
+                // The receiver waits for the job ([`Worker::drop`]), so every send arrives.
+                let _ = tx.send(Sent::Progress(job.progress()));
+                ctx.request_repaint_after(PROGRESS_EVERY);
+            };
+            let _ = tx.send(Sent::Back(Box::new(job), done));
+            ctx.request_repaint();
+        });
+        Self { sent, stop }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Within a slice the job comes back, and is dropped here; a panic there ends the channel.
+        while let Ok(sent) = self.sent.recv() {
+            if matches!(sent, Sent::Back(..)) {
+                break;
+            }
+        }
+    }
+}
+
+impl Exporting {
+    pub fn new(job: Job) -> Self {
+        Self {
+            export: job.export().clone(),
+            title: job.title(),
+            progress: job.progress(),
+            job: Some(job),
+            worker: None,
+        }
+    }
+
+    pub fn export(&self) -> &Export {
+        &self.export
+    }
+
+    /// The busy screen's title ([`Job::title`]), and how far the job is.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
+    /// The job is on its worker, which asks `ctx` for the frames that show its progress.
+    pub fn away(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// The frame's turn: what the worker sent, or the job sent away where it can go, else a step of it here (on the
+    /// web a slice). What the job ended with, or a stem to write, as [`Job::step`].
+    pub fn poll(&mut self, ctx: &egui::Context) -> Option<Done> {
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.sent.try_recv() {
+                    Ok(Sent::Progress(progress)) => self.progress = progress,
+                    Ok(Sent::Back(job, done)) => {
+                        (self.title, self.progress) = (job.title(), job.progress());
+                        (self.job, self.worker) = (Some(*job), None);
+                        return done;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.worker = None;
+                        return Some(Done::Failed(RenderError::Stopped));
+                    }
+                }
+            }
+        }
+        let job = self.job.as_mut()?;
+        if THREADS && job.runs_anywhere() {
+            let job = self.job.take()?;
+            self.worker = Some(Worker::spawn(job, ctx.clone()));
+            return None;
+        }
+        let done = match THREADS {
+            // Only what must run here: a block at most.
+            true => job.step(&mut || true),
+            false => job.step(&mut slice()),
+        };
+        (self.title, self.progress) = (job.title(), job.progress());
+        done
     }
 }
 

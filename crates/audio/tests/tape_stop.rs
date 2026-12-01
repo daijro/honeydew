@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "../src/biquad.rs"]
 mod biquad;
+// What only the effect host calls (`ring_len`) is unused here.
+#[allow(dead_code)]
 #[path = "../src/tape_stop.rs"]
 mod tape_stop;
 

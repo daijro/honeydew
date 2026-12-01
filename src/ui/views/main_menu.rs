@@ -171,6 +171,35 @@ pub fn sounds_question(why: Option<String>) -> Nav {
     })
 }
 
+/// Android's sound library questions (#190): [`sounds_download_question`]'s and [`sounds_remove_question`]'s
+/// tags, whose answers the app takes (`app/updates.rs`).
+pub const SOUNDS_DOWNLOAD_TAG: &str = "main_menu_sounds_download";
+pub const SOUNDS_REMOVE_TAG: &str = "main_menu_sounds_remove";
+
+/// Before the sound library downloads on Android (#190): at start without one, once per shipped release, and from
+/// SETTINGS `Sound library`. Its size, then `Download` (yes) or `Later`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sounds_download_question() -> Nav {
+    let mb = crate::content::install::SHIPPED_MB.trim();
+    let lines = vec![
+        "Download the sound library?".into(),
+        format!("About {mb} MB of instruments, kits and loops."),
+        "You can download or remove it later in SETTINGS.".into(),
+    ];
+    message(SOUNDS_DOWNLOAD_TAG, lines, "Download", "Later")
+}
+
+/// SETTINGS `Sound library`'s `Remove` on Android (#190): `Remove` (yes) or `Cancel`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sounds_remove_question() -> Nav {
+    let mb = crate::content::install::SHIPPED_MB.trim();
+    let lines = vec![
+        "Remove the sound library?".into(),
+        format!("This frees about {mb} MB. Songs that use its sounds will show them as missing."),
+    ];
+    message(SOUNDS_REMOVE_TAG, lines, "Remove", "Cancel")
+}
+
 /// `Exit <app>?` with `Yes` / `Cancel`, tagged [`QUIT_TAG`]. It never asks about unsaved changes.
 pub fn quit_question() -> Nav {
     message(QUIT_TAG, vec![format!("Exit {APP_NAME}?")], "Yes", "Cancel")
@@ -277,6 +306,8 @@ pub fn show(
     #[cfg(target_os = "android")]
     if *tab == MenuTab::Settings {
         settings.library = Some(crate::android::all_files_access());
+        let installed = crate::content::install::dir().is_some_and(|dir| dir.exists());
+        settings.sound_library = Some(installed);
     }
     state.menu.set_factory(app.files.factory);
     let action = state.menu.show(
@@ -292,6 +323,13 @@ pub fn show(
     }
     if settings.take_install_sounds() {
         nav = Some(sounds_question(None));
+    }
+    #[cfg(target_os = "android")]
+    if settings.take_sound_library_tap() {
+        nav = Some(match settings.sound_library == Some(true) {
+            true => sounds_remove_question(),
+            false => sounds_download_question(),
+        });
     }
     plugin_folders(settings.take_plugin_action(), app.settings);
     nav = nav.or(library_folders(settings.take_library_tap(), app));

@@ -287,6 +287,7 @@ fn the_region_menu_has_the_audio_items_in_two_columns() {
             ("Normalize", 1, 0),
             ("Fade In", 1, 1),
             ("Fade Out", 1, 2),
+            ("Detect key", 1, 3),
         ]
     );
     assert!(items.iter().all(|i| !i.disabled));
@@ -661,15 +662,12 @@ fn a_long_press_marquees_and_copy_then_paste_adds_the_points() {
         .ctx
         .read_response(egui::Id::new(("audio_point_button", 0usize)));
     rig.click(copy.expect("the floating row").rect.center());
-    assert_eq!(
-        rig.ed.sel,
-        [true, true],
-        "the row's press is not the grid's"
-    );
+    // A Honeydew change (0.5.6): Copy deselects, which closes the row, and asks the host to flash `Copied`.
+    assert_eq!(rig.ed.sel, [false, false]);
+    assert_eq!(rig.take(), [Action::Copied]);
     let copied = automation::clipboard(&rig.off.ctx);
     assert_eq!(copied, points::copy(&pts, &[true, true], 65535));
     // A long press without moving shows `Paste`; its tap pastes at the button's beat.
-    rig.click(pos2(700.0, 300.0));
     let at = pos2(572.0, 200.0);
     rig.run(vec![egui::Event::PointerMoved(at)]);
     rig.button(at, true);

@@ -442,3 +442,152 @@ fn an_editor_frame_names_the_pixels_changed_since_the_app_took_the_last() {
         "two paints: (3, 2), then both back"
     );
 }
+
+/// Issue #194: a built-in plugin's state in a song file is framed by the host (upstream's 9d5664e): nih-plug reserves
+/// the length a state claims, so a damaged length aborted the app. One that lies is refused, and the JSON loads with or
+/// without its length before it.
+#[test]
+fn a_built_in_plugins_state_length_is_the_hosts() {
+    let mut song = Song::default();
+    song.add_channel(ChannelKind::Instrument);
+    let id = song.channels[1].id;
+    plugins::add(&mut song.channels[1].rack, id, &uid("Lemon Trio"), 0).unwrap();
+    let p = &mut song.channels[1].rack.modules[0].params[1];
+    *p = if *p > 0.5 { 0.0 } else { 1.0 };
+    let want = *p;
+    plugins::sync(&song);
+    plugins::store_states(&mut song);
+    let saved = song.channels[1].rack.modules[0]
+        .file
+        .plugin
+        .as_ref()
+        .unwrap()
+        .state
+        .clone();
+    let json = &saved[8..];
+    let mut lying = u64::MAX.to_le_bytes().to_vec();
+    lying.extend_from_slice(json);
+    for (state, loads) in [(&lying[..], false), (json, true), (&saved[..], true)] {
+        plugins::song_replaced();
+        let mut back = song.clone();
+        let module = &mut back.channels[1].rack.modules[0];
+        module.params.truncate(1);
+        let plugin = module.file.plugin.as_mut().unwrap();
+        plugin.params.clear();
+        plugin.state = state.into();
+        plugins::sync(&back);
+        plugins::adopt_params(&mut back);
+        let got = back.channels[1].rack.modules[0].params.get(1).copied();
+        assert_eq!(
+            got.is_some_and(|got| (got - want).abs() < 0.02),
+            loads,
+            "{got:?}"
+        );
+    }
+}
+
+/// Issue #194: a song's sample path names no folder by the environment (upstream reads `%NAME%` from it since
+/// 28a3635): a song only reaches the files it names.
+#[test]
+fn a_sample_path_takes_no_folder_from_the_environment() {
+    let lib = os_engine::SampleLibrary::new(None);
+    let got = lib.resolve("%HOME%/song.wav").unwrap();
+    assert_eq!(got, std::path::Path::new("%HOME%/song.wav"));
+}
+
+/// Issue #194: a song saved by 0.5.5 with every built-in plugin, each param moved (`tests/fixtures/
+/// lemon-plugins-0.5.5.flm`), opens with each plugin's settings as 0.5.5 read them back from its state.
+#[test]
+fn a_song_saved_by_0_5_5_opens_with_its_plugins_settings() {
+    let bytes = include_bytes!("fixtures/lemon-plugins-0.5.5.flm");
+    let mut song = honeydew::flm::read(bytes).unwrap();
+    fn plugin_modules(song: &mut Song) -> Vec<&mut honeydew::song::ModuleInstance> {
+        let modules = song.channels.iter_mut().flat_map(|c| &mut c.rack.modules);
+        modules.filter(|m| m.file.plugin.is_some()).collect()
+    }
+    let saved: Vec<(String, Vec<(u32, f32)>)> = plugin_modules(&mut song)
+        .into_iter()
+        .map(|m| {
+            let plugin = m.file.plugin.as_ref().unwrap();
+            let moved = plugin.params.iter().zip(&m.params[1..]);
+            let moved = moved
+                .filter(|(p, v)| (p.default - **v).abs() > 0.01)
+                .count();
+            assert!(
+                moved > 0 || plugin.params.is_empty(),
+                "{}: its state kept no setting",
+                plugin.name
+            );
+            let ids = plugin.params.iter().map(|p| p.id);
+            (
+                plugin.name.clone(),
+                ids.zip(m.params[1..].to_vec()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(saved.len(), builtin::all().len());
+    plugins::song_replaced();
+    for m in plugin_modules(&mut song) {
+        m.params.truncate(1);
+        m.file.plugin.as_mut().unwrap().params.clear();
+    }
+    let states: Vec<_> = plugin_modules(&mut song)
+        .into_iter()
+        .map(|m| m.file.plugin.as_ref().unwrap().state.clone())
+        .collect();
+    plugins::sync(&song);
+    assert!(plugins::adopt_params(&mut song));
+    // And each one saves its state as it read it, byte for byte (Lemon Drum Sampler keeps all of it there).
+    for m in plugin_modules(&mut song) {
+        m.file.plugin.as_mut().unwrap().state = Default::default();
+    }
+    plugins::store_states(&mut song);
+    for (m, old) in plugin_modules(&mut song).into_iter().zip(&states) {
+        let plugin = m.file.plugin.as_ref().unwrap();
+        assert!(plugin.state == *old, "{}: its state changed", plugin.name);
+    }
+    for (m, (name, want)) in plugin_modules(&mut song).into_iter().zip(saved) {
+        let plugin = m.file.plugin.as_ref().unwrap();
+        for (id, want) in want {
+            let at = plugin.params.iter().position(|p| p.id == id);
+            let got = at.map(|i| m.params[1 + i]);
+            assert!(
+                got.is_some_and(|got| (got - want).abs() < 1e-4),
+                "{name} param {id}: {got:?} against {want}"
+            );
+        }
+    }
+}
+
+/// Issue #180: in Citrus's Init patch, switching on operator 1's volume envelope (Vol > Env) left it silent: a fresh
+/// envelope was flat at 0, and its amount 0. It now takes no part until it is shaped.
+#[test]
+fn citrus_sounds_with_an_operators_volume_envelope_on() {
+    use citrus::ctl::{Field, set};
+    use citrus::engine::{Citrus, NoteOn};
+    use citrus::state::OP_VOLUME;
+    use citrus::voice::Levels;
+    let peak = |env: bool| {
+        let mut st = citrus::preset::default_patch();
+        set(&mut st, Field::Part(0, OP_VOLUME, 0, 0), i32::from(env));
+        let mut c = Citrus::new(48_000);
+        c.set_state(st);
+        let levels = Levels {
+            vol: 1.0,
+            pan: 0.0,
+            pitch: 0.0,
+            mod_x: 0.0,
+            mod_y: 0.0,
+        };
+        c.note_on(NoteOn {
+            levels,
+            velocity: 100.0 / 128.0,
+            release: 0.5,
+        });
+        let (mut l, mut r) = (vec![0.0f32; 4800], vec![0.0f32; 4800]);
+        c.render(&mut l, &mut r);
+        l.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    };
+    let (off, on) = (peak(false), peak(true));
+    assert!(off > 0.1 && (on - off).abs() < 1e-3, "{on} against {off}");
+}

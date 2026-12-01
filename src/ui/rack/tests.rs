@@ -3144,6 +3144,31 @@ fn a_note_echo_card_shows_whether_echoes_are_pending() {
 }
 
 #[test]
+fn a_card_showing_its_analysis_keeps_the_engine_feeding_it() {
+    // #183, #184: the engine feeds a module's analysis only while a panel shows it, a second at a time.
+    use honeydew_audio::analysis::WATCH;
+    let mut rig = with_blob(24, None);
+    rig.rack.meters = Some(vec![ModuleMeter {
+        key: ModuleKey {
+            channel: CHANNEL,
+            instance_id: 2,
+        },
+        value: MeterSnapshot::default(),
+        analysis: vec![0.0; 2],
+    }]);
+    rig.frame(vec![]);
+    assert_eq!(sent(&rig), [(WATCH, 1.0)]);
+    // Minimized, the card shows none; nor does a rack without a stream.
+    rig.channel.rack.get_mut(2).unwrap().minimized = true;
+    rig.frame(vec![]);
+    assert_eq!(sent(&rig), []);
+    rig.channel.rack.get_mut(2).unwrap().minimized = false;
+    rig.rack.meters = None;
+    rig.frame(vec![]);
+    assert_eq!(sent(&rig), []);
+}
+
+#[test]
 fn a_slicer_sensitivity_edit_rebuilds_the_engine_once_the_pointer_is_up() {
     // The Slicer slices on the app thread at build, from its `SENS`: the edit is a new song, not a `SetSetting`.
     let sens = [

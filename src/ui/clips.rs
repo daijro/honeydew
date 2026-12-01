@@ -1,8 +1,9 @@
 //! Playlist clips. Each track row shows its lane's clips as [`paint_clip`] draws them, rounded boxes: the current clip
 //! has the light outline. The selection (one clip, or a marquee's group) is one pulsing `text` box with its capsule
 //! handles (start, end, and a bar under an audio clip that does not loop, [`paint_handle`]) and the floating `Copy`,
-//! `Duplicate`, `Delete`, `Snap`, `Edit`, `More...` above it: `Copy` fills the clipboard, `Duplicate` (#68)
-//! puts a copy right after the selection. Dragging a clip moves it, dragging a handle resizes it (each clip of a
+//! `Duplicate`, `Delete`, `Snap`, `Edit`, `More...` above it: `Copy` fills the clipboard, deselects and flashes
+//! [`COPIED`] (a Honeydew change, 0.5.6), `Duplicate` (#68) puts a copy right after the selection. Dragging a clip
+//! moves it, dragging a handle resizes it (each clip of a
 //! group). Positions snap to the ruler's Snap unit (its mode, Auto by the zoom); with Snap off, drags go to whole ticks
 //! while the insert menu, `Duplicate` and `Snap` keep the mode's unit. Clips drag between tracks of any channel by lane
 //! kind ([`Clips::drag_rows`]).
@@ -27,11 +28,16 @@
 //! - A long press on empty track space (any track) shows the menu there from 300 ms on, while the finger holds still,
 //!   and keeps it at the lift; dragging on makes it a marquee instead, and hides the menu. A right click on empty track
 //!   space shows the menu there too.
+//! - A move from a fade handle at the selected audio clip's top corner drags its fade (a Honeydew addition, #216; its zone
+//!   reaches over the track above and comes before the clip's body and handles, [`fades`]).
+
+use std::borrow::Cow;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
     pos2, vec2,
 };
+use honeydew_audio::analysis::key;
 use honeydew_audio::drums::SPEED;
 use honeydew_audio::sample_edit::speed_ratio;
 use honeydew_audio::slicer;
@@ -63,6 +69,8 @@ use crate::ui::views::{AppCtx, Nav, Overlay, message};
 use crate::ui::widgets::truncated;
 use crate::ui::{UiCtx, gesture, primary_down_live};
 
+mod fades;
+
 /// The double-tap window: a tap on the current clip released this soon after the previous clip tap opens its editor.
 const DOUBLE_TAP_S: f64 = 0.3;
 /// The marquee's square while held, in U.
@@ -74,6 +82,10 @@ const ROW_POP: f32 = 0.6;
 /// A hidden track's row, which Settings `Show hidden tracks` shows: `background` at this alpha over its header and clips,
 /// under the playhead and the selection.
 pub(crate) const HIDDEN_VEIL: f32 = 0.6;
+/// The flash after a floating row's `Copy` that only fills a clipboard: the playlist's, the automation editor's and
+/// the audio clip editor's points' (a Honeydew change, 0.5.6: the row stayed with no word of the copy). The row closes
+/// with it.
+pub(crate) const COPIED: &str = "Copied";
 
 /// The side of the square a touch held on empty grid grows, `elapsed` seconds after its touch-down: 3 U·k,
 /// k = clamp(4.4333·elapsed − 0.33, 0, 1). It shows from about 74 ms and is 3 U at 300 ms.
@@ -330,8 +342,12 @@ pub struct Clips {
     /// `open` act ([`Self::keys`]); `None` before any: tick 0 on the current track.
     cursor: Option<(f64, (usize, usize))>,
     /// The clip clipboard (`copy`, `cut`): the clips last copied, each with the track it was on (which follows the
-    /// tracks as they move, [`Self::rekey`]) and that track's kind. The song's: a new song starts without it.
+    /// tracks as they move, [`Self::rekey`]) and that track's kind. A Honeydew change (#208): another song opened keeps it
+    /// ([`Self::song_replaced`]), as the note clipboard is kept.
     clipboard: Vec<(ClipRef, LaneKind, Clip)>,
+    /// The clipboard was copied in another song: its tracks are that song's, so a paste lays it out from the cursor's
+    /// track ([`Self::to_paste`]).
+    foreign: bool,
     /// Whether the playlist's scroller has the touch and it left its calm zone (on either axis, 0.5 U each); `None`
     /// when the scroller has no such touch. A touch on empty lane space decides by it. The host sets it each frame.
     pub(crate) left_calm: Option<bool>,
@@ -340,6 +356,8 @@ pub struct Clips {
     /// Issue #64: the clips `Replace sample...` asks about, while it asks (the app keeps it). Each
     /// shows over the question's dim, outlined in `text` ([`message::lift_layer`]); the other clips stay dimmed.
     pub(crate) marked: Vec<ClipRef>,
+    /// A fade handle's drag ([`fades`]).
+    fade: Option<fades::FadeDrag>,
 }
 
 /// The channels and tracks a playlist `Delete` left with no clip, by index: the app asks whether they go too.
@@ -403,6 +421,8 @@ struct Touch {
     cancelled: bool,
     /// The insert menu that showed at the touch-down (its press hid it).
     menu: Option<(usize, usize, f64)>,
+    /// It landed on that fade handle's zone of the clip ([`fades::hit`]).
+    fade: Option<fades::Side>,
 }
 
 #[derive(Clone)]
@@ -593,14 +613,15 @@ impl Clips {
         let painter = ui.painter_at(grid);
         let tempo = app.song.tempo_bpm;
         // A touch on a clip or in the group's frame hides the selection's handles (and its floating row) until it ends;
-        // a handle's own does not. A quiet selection has none.
+        // a handle's own does not, a fade handle's included. A quiet selection has none.
         let body = self.quiet
             || (self.drag.as_ref()).is_some_and(|d| d.part == Part::Body)
             || (self.touch).is_some_and(|t| {
-                matches!(
-                    t.on,
-                    Target::Clip(_, Part::Body) | Target::Group(_, Part::Body)
-                )
+                t.fade.is_none()
+                    && matches!(
+                        t.on,
+                        Target::Clip(_, Part::Body) | Target::Group(_, Part::Body)
+                    )
             });
         let current = self.current_clip(app);
         // The current clip's outline goes over every row and clip, after them all ([`paint_outline`]).
@@ -639,6 +660,14 @@ impl Clips {
                     );
                 };
                 draw(&painter);
+                if !channel.lanes[r.lane].collapsed {
+                    fades::paint(&painter, &app.cx, clip, clip_box(rect, m), axis);
+                }
+                // #187: a stretch still rendering pulses `LOADING...` over its clip, as a picker's loading row does.
+                let slot = clip.file.sample.as_deref();
+                if slot.is_some_and(|s| app.audio.samples.rendering(s)) {
+                    paint_rendering(&painter, &app.cx, clip_box(rect, m), ui.input(|i| i.time));
+                }
                 // A marked clip again over the message's dim, outlined in `text` 2 px wide.
                 if self.marked.contains(&r) {
                     let lifted = painter.clone().with_layer_id(message::lift_layer());
@@ -753,6 +782,19 @@ impl Clips {
                 });
             }
         }
+        // The selected clip's fade handles, over the selection while its handles show (a Honeydew addition, 0.5.6). The
+        // floating row keeps clear of their zones.
+        let mut fade_zones = Vec::new();
+        if let Some(r) = self.selected.filter(|_| shown_box.is_some() && !body)
+            && let Some(&(_, rect)) = blocks.iter().find(|b| b.0 == r)
+            && let Some(clip) = find(app.song, r)
+            && (app.song.channels[r.channel].lanes.get(r.lane)).is_some_and(|l| !l.collapsed)
+        {
+            for (side, zone) in fades::handles(&painter, &app.cx, clip, clip_box(rect, m), axis) {
+                handles.push(zone);
+                fade_zones.push((r, side, zone));
+            }
+        }
         if self.marquee.is_some_and(|marquee| {
             marquee.dragged || crate::ui::gesture::left_calm(marquee.from, pos, m.u(1.0))
         }) {
@@ -761,6 +803,15 @@ impl Clips {
         let (on_menu, picker) = self.insert_menu(ui, app, grid, rows, axis, (snap, bar), pressed);
         if on_menu {
             landed = None;
+        }
+        // A touch-down in a fade handle's zone of the selected clip, wherever in the grid it landed (the zone reaches
+        // over the track above), is that clip's body's: a move drags the handle.
+        let fade = match (landed, pos, self.selected) {
+            (Some(_), Some(p), Some(r)) if pressed => fades::hit(&fade_zones, r, p).map(|s| (r, s)),
+            _ => None,
+        };
+        if let Some((r, _)) = fade {
+            landed = Some(Target::Clip(r, Part::Body));
         }
 
         // The touch-down, then the touch until it is decided (module docs). With the selection modifier, one on
@@ -807,6 +858,7 @@ impl Clips {
                 shown,
                 cancelled: false,
                 menu,
+                fade: fade.map(|f| f.1),
             });
         }
         let mut nav = None;
@@ -897,6 +949,7 @@ impl Clips {
             .show(ui, "clip_button", sel, view, &labels, &app.cx);
         let button = clicked.and_then(|(i, center)| self.act(app, i, center, snap));
         self.follow_drag(ui, app, axis, drag_unit, rows);
+        self.follow_fade(ui, app, axis);
         // A handle let go wobbles from the growth it had.
         if self.touch.is_none() && self.drag.is_none() {
             let let_go = self.held.take().map(|(part, t)| (part, now, grow(now - t)));
@@ -989,9 +1042,60 @@ impl Clips {
             .collect();
         self.insert = (self.insert).and_then(|(c, l, tick)| track(c, l).map(|(c, l)| (c, l, tick)));
         self.cursor = (self.cursor).and_then(|(tick, (c, l))| track(c, l).map(|t| (tick, t)));
-        // A clip whose track is gone goes from the clipboard.
-        let kept = std::mem::take(&mut self.clipboard).into_iter();
-        self.clipboard = kept.filter_map(|(r, k, c)| Some((map(r)?, k, c))).collect();
+        // A clip whose track is gone goes from the clipboard; one copied in another song has no track here.
+        if !self.foreign {
+            let kept = std::mem::take(&mut self.clipboard).into_iter();
+            self.clipboard = kept.filter_map(|(r, k, c)| Some((map(r)?, k, c))).collect();
+        }
+    }
+
+    /// Another song opened: what belonged to the old one goes, but the clipboard stays, for a paste there (#208).
+    pub(crate) fn song_replaced(&mut self) {
+        *self = Self {
+            clipboard: std::mem::take(&mut self.clipboard),
+            foreign: true,
+            ..Self::default()
+        };
+    }
+
+    /// The clipboard as a paste on `track` takes it ([`paste_clips`]). Copied in another song, its tracks top to bottom
+    /// each go on the next shown track of their kind from `track` down, then from the top, one track each; a clip with
+    /// no such track is left out.
+    fn to_paste(
+        &self,
+        song: &Song,
+        track: (usize, usize),
+        show_hidden: bool,
+    ) -> Cow<'_, [(ClipRef, LaneKind, Clip)]> {
+        if !self.foreign {
+            return Cow::Borrowed(&self.clipboard);
+        }
+        let rows = track_rows(song, show_hidden);
+        let rows: Vec<_> = rows.iter().map(|r| (r.channel, r.lane)).collect();
+        let at = rows.iter().position(|&t| t == track).unwrap_or(0);
+        let mut free: Vec<_> = rows[at..].iter().chain(&rows[..at]).copied().collect();
+        let mut from: Vec<_> = (self.clipboard.iter())
+            .map(|(r, k, _)| ((r.channel, r.lane), *k))
+            .collect();
+        from.sort_by_key(|f| f.0);
+        from.dedup_by_key(|f| f.0);
+        let kind = |(c, l): (usize, usize)| song.channels[c].lanes[l].kind;
+        let mut to = Vec::new();
+        for (source, k) in from {
+            if let Some(i) = free.iter().position(|&t| kind(t) == k) {
+                to.push((source, free.remove(i)));
+            }
+        }
+        let placed = (self.clipboard.iter()).filter_map(|(r, k, clip)| {
+            let &(_, (channel, lane)) = to.iter().find(|t| t.0 == (r.channel, r.lane))?;
+            let r = ClipRef {
+                channel,
+                lane,
+                ..*r
+            };
+            Some((r, *k, clip.clone()))
+        });
+        Cow::Owned(placed.collect())
     }
 
     /// The view scrolled or zoomed sideways: the insert menu hides. (The floating row hides at any view change by
@@ -1000,12 +1104,14 @@ impl Clips {
         self.insert = None;
     }
 
-    /// A touch on empty track space held past a tap, or its marquee: the playlist does not scroll under it (`now`,
-    /// input time).
+    /// A touch on empty track space held past a tap, or its marquee, or a fade handle's touch (whose zone reaches over
+    /// the empty track space above its clip) or drag: the playlist does not scroll under it (`now`, input time).
     pub(crate) fn busy(&self, now: f64) -> bool {
         self.marquee.is_some()
+            || self.fade.is_some()
             || (self.touch).is_some_and(|t| {
-                matches!(t.on, Target::Lane(..)) && gesture::is_long(now - t.since)
+                t.fade.is_some()
+                    || matches!(t.on, Target::Lane(..)) && gesture::is_long(now - t.since)
             })
     }
 
@@ -1017,6 +1123,7 @@ impl Clips {
             last_tap: self.last_tap,
             cursor: self.cursor,
             clipboard: std::mem::take(&mut self.clipboard),
+            foreign: self.foreign,
             ..Self::default()
         };
     }
@@ -1058,8 +1165,8 @@ impl Clips {
             EditKey::Cut | EditKey::Delete => {}
             EditKey::Paste => {
                 let show = app.settings.show_hidden_tracks;
-                let pasted =
-                    paste_clips(app.song, &self.clipboard, tick, (channel, lane), snap, show);
+                let clips = self.to_paste(app.song, (channel, lane), show);
+                let pasted = paste_clips(app.song, &clips, tick, (channel, lane), snap, show);
                 if !pasted.is_empty() {
                     self.set_selection(pasted);
                     app.song_edited(true);
@@ -1147,6 +1254,10 @@ impl Clips {
         };
         let tap = !gesture::is_long(now - touch.since);
         match touch.on {
+            // From a fade handle's zone: the handle's drag, at once on any clip.
+            Target::Clip(r, _) if moved && touch.fade.is_some() => {
+                self.start_fade(app, r, &touch, axis)
+            }
             Target::Clip(_, part) if moved && !touch.cancelled => {
                 if touch.current || !tap {
                     self.start(app, part, Some(touch.origin), axis);
@@ -1268,8 +1379,8 @@ impl Clips {
             }
             Some(Tap::Button(_)) => {
                 let show = app.settings.show_hidden_tracks;
-                let pasted =
-                    paste_clips(app.song, &self.clipboard, tick, (channel, lane), snap, show);
+                let clips = self.to_paste(app.song, (channel, lane), show);
+                let pasted = paste_clips(app.song, &clips, tick, (channel, lane), snap, show);
                 if !pasted.is_empty() {
                     self.set_selection(pasted);
                     app.song_edited(true);
@@ -1559,6 +1670,7 @@ impl Clips {
     }
 
     fn copy_selection(&mut self, song: &Song) {
+        self.foreign = false;
         self.clipboard = self
             .targets()
             .iter()
@@ -1574,7 +1686,11 @@ impl Clips {
         let targets = self.targets();
         let &first = targets.first()?;
         match OPS[i].0 {
-            ClipOp::Copy => self.copy_selection(app.song),
+            ClipOp::Copy => {
+                self.copy_selection(app.song);
+                self.deselect();
+                app.files.flash(COPIED);
+            }
             ClipOp::Duplicate => {
                 let copies = copy_clips(app.song, &targets, snap);
                 self.set_selection(copies);
@@ -1618,6 +1734,7 @@ impl Clips {
             ),
             MorePage::Chop => ("clip_chop", chop_items()),
             MorePage::Tempo(bpm) => ("clip_tempo", tempo_items(bpm, app.song.tempo_bpm)),
+            MorePage::Key(found) => ("clip_key", key_items("Sample", found)),
         };
         let result = popup::show(
             ui.ctx(),
@@ -1665,8 +1782,9 @@ impl Clips {
             .then(|| Nav::Open(Overlay::ReplaceSamplePicker(first.into())))
     }
 
-    /// The audio clip `r`'s `More...` picks (#91): `Chop...` and `Match tempo...` show their pages in
-    /// place of the menu at `center` (the sample's tempo detected, [`slicer::tempo`], else the song's); a step moves
+    /// The audio clip `r`'s `More...` picks (#91): `Chop...` and `Match tempo...` (and `Detect key...`, #162, #206)
+    /// show their pages in place of the menu at `center` (the sample's tempo detected, [`slicer::tempo`], else the
+    /// song's); a step moves
     /// that tempo; a chop or the match edits the clip, the chop's pieces then selected. Whether the song changed.
     fn audio_page(
         &mut self,
@@ -1696,6 +1814,9 @@ impl Clips {
             MoreOp::TempoStep(step) => MorePage::Tempo(step_bpm(bpm, f64::from(step))),
             MoreOp::TempoHalf => MorePage::Tempo((bpm / 2.0).max(lo)),
             MoreOp::TempoDouble => MorePage::Tempo((bpm * 2.0).min(hi)),
+            MoreOp::DetectKey => {
+                MorePage::Key(sample().and_then(|(s, _)| key::detect(&s.data, 0..usize::MAX)))
+            }
             MoreOp::TempoMatch => {
                 let Some((s, _)) = sample() else {
                     return false;
@@ -2216,6 +2337,25 @@ fn paint_clip(
             waveform(&painter, clip, wave, area, axis, ink, m);
         }
     }
+}
+
+/// Honeydew change (#187): over an audio clip whose stretch still renders, in its clip box `b` at `t` seconds, the
+/// pickers' loading pulse ([`crate::ui::picker_preview::pulse`]): `text` at that α, and `LOADING...` in `menuFill`,
+/// 8 pt.
+fn paint_rendering(painter: &Painter, cx: &UiCtx, b: Rect, t: f64) {
+    use crate::ui::picker_preview::{LOADING, pulse};
+    let (c, m) = (&cx.theme.colors, cx.m);
+    let body = painter.with_clip_rect(painter.clip_rect().intersect(b));
+    body.rect_filled(b, m.u(CORNER), c.text.to_color32().gamma_multiply(pulse(t)));
+    let font = m.font_id(FontSize::Pt8);
+    body.text(
+        b.center(),
+        Align2::CENTER_CENTER,
+        LOADING,
+        font,
+        c.menu_fill.to_color32(),
+    );
+    painter.ctx().request_repaint();
 }
 
 /// The current clip's frame F around its clip box `b`: grown 1.5t on every side, its corners r + 1.5t, and its α a
@@ -3048,6 +3188,8 @@ pub enum MoreOp {
     TempoHalf,
     TempoDouble,
     TempoMatch,
+    /// A Honeydew addition (#162, #206): `Detect key...` opens the sample's key page.
+    DetectKey,
 }
 
 /// What the `More...` dropdown shows: its menu, or the page a menu item opened in its place.
@@ -3058,6 +3200,8 @@ enum MorePage {
     Chop,
     /// The sample-tempo page at this BPM.
     Tempo(f64),
+    /// The sample's key page ([`key_items`]).
+    Key(Option<key::Estimate>),
 }
 
 /// The chop page: `Every` 1/6 … 1 beat, `At` the sample's transients.
@@ -3108,6 +3252,44 @@ fn tempo_items(bpm: f64, tempo: f64) -> Vec<PopupItem<MoreOp>> {
             format!("Match to {} BPM", transport_bpm_text(tempo)),
         )])
         .collect()
+}
+
+/// A Honeydew addition (#162, #206): the key page of `what` (`Sample`, `Selection`), one line a row: the key
+/// [`key::detect`] found and its confidence; when it is unsure, that, and the two likeliest keys.
+pub(crate) fn key_items<T>(what: &str, found: Option<key::Estimate>) -> Vec<PopupItem<T>> {
+    let confidence = |e: key::Estimate| format!("Confidence {:.0} %", e.confidence * 100.0);
+    let lines = match found {
+        None => vec![format!("{what}: no key found")],
+        Some(e) if e.sure => vec![format!("{what}: {}", e.key.name()), confidence(e)],
+        Some(e) => vec![
+            format!("{what}: key unsure"),
+            format!("Maybe {} or {}", e.key.name(), e.other.name()),
+            confidence(e),
+        ],
+    };
+    (lines.into_iter().enumerate())
+        .map(|(row, line)| PopupItem::header(0, row, line))
+        .collect()
+}
+
+/// A Honeydew addition (#162, #206): the key of `clip`'s sample under its content ticks `range`, mapped to frames as the
+/// waveform draws them ([`Wave`]: a reversed sample's mirrored).
+pub(crate) fn range_key(
+    samples: &mut SampleCache,
+    files: &ProjectFiles,
+    clip: &Clip,
+    tempo: f64,
+    range: crate::ui::region::TimeRange,
+) -> Option<key::Estimate> {
+    let (s, wave) = audio_wave(samples, files, clip, tempo)?;
+    let frame = |tick: u32| (f64::from(tick) / f64::from(PPQ) * wave.per_beat) as usize;
+    let (a, b, n) = (frame(range.start), frame(range.end), wave.frames);
+    let frames = if wave.reversed {
+        n.saturating_sub(b)..n.saturating_sub(a)
+    } else {
+        a..b
+    };
+    key::detect(&s.data, frames)
 }
 
 /// `Chop...`'s Sensitivity for `Transients`: the Slicer panel's default.
@@ -3216,6 +3398,7 @@ pub fn more_items(clips: &[&Clip], playhead: u64, combine: bool) -> Vec<PopupIte
                     (MoreOp::ReplaceSample, "Replace sample...", true),
                     (MoreOp::MatchTempo, "Match tempo...", true),
                     (MoreOp::Chop, "Chop...", true),
+                    (MoreOp::DetectKey, "Detect key...", true),
                 ]
             }),
     )

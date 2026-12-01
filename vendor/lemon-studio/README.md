@@ -16,7 +16,7 @@ tests need Lemon's engine and plugins, so their dev-dependencies are not carried
 tests included), with `os-engine/src/formula.rs` (the formula language Lemon Formula Controller's effect reads), at its
 own commit:
 
-- Effects commit: `011a03f23d9db7f10f07cd7d165cc978a9dda263`
+- Effects commit: `0aa419ce881558fa51522e517de4db35b284f84d`
 
 Honeydew runs `reverb.rs` and `dynamics.rs` as the built-in effects Lemon Reverb and Lemon Limiter
 (`crates/audio/src/lemon.rs`, on every platform); the others come along so that `mod.rs` stays upstream's (they use
@@ -44,7 +44,7 @@ compiled in with their `linked` feature (no exported entry points) and hosted th
 tables (`src/plugins/builtin.rs`). Their editors draw into the rack cards (`embed`, below). From upstream, at its own
 commit:
 
-- Plugins commit: `011a03f23d9db7f10f07cd7d165cc978a9dda263`
+- Plugins commit: `0aa419ce881558fa51522e517de4db35b284f84d`
 
 - `plugins/lemon-3x-osc`, `plugins/lemon-sampler` and `plugins/lemon-parametric-eq-2`: their `src/` (no examples).
 - Since 0.4.9, effects: `plugins/lemon-small-fx` (the plugin, parameters and editor Lemon Studio's small
@@ -102,14 +102,23 @@ change)` or `(vendored addition)` in the code:
   buffers) on a note, and its effects copy a delay's input each block while a delay is on.
 - Tesla: its player takes a new sample or envelope only when the list of old ones has room and is free, so the audio
   thread never frees the one it lets go of (while Tesla's thread cleared that list, it did: `tests/rt_alloc.rs`).
+- Citrus (#180): a fresh articulator that scales (an operator's volume, mod and damp, a filter's volume) has its
+  envelope flat at 1 and its envelope amount 1, where upstream's are 0: switching its envelope on (Vol > Env) left the
+  operator silent, as no control sets the amount. It now takes no part until shaped. Upstream's curve view test starts
+  its envelope at 0 again. A patch from a song or preset keeps its own.
 - `os-engine`'s `sample.rs`: a file the host keeps in memory (`provide`: the browser's, which has no file system) is
-  read before the disk.
+  read before the disk. And a sample path's `%NAME%` is not read from the environment (`expand_env`, upstream's since
+  28a3635, for FL's `%USERPROFILE%`): a song reaches only the files it names (#194; FL's own placeholders stay).
 - `os-dsp`: in the browser, which cannot compile Signalsmith Stretch (C++), `src/stretch_web.rs` (Honeydew's own file)
   stands in for `stretch.rs`: it resamples, so a stretched sound's pitch follows its speed there.
 - `os-dsp`'s web `whole_formant` (Tesla's Time stretch / pitch shift) is `whole`: the formants follow the resampling.
 - The manifests are Honeydew's (as for the hosts), with `crate-type` lib only, nih-plug by path without its VST3 feature,
   the feature `embed` (`os-plugkit/embed` and `os-hostlink/embed`), `rfd` as `host-rfd`, and lint settings for upstream
-  warnings and lints Rust 1.91 does not know.
+  warnings and lints Rust 1.91 does not know. Upstream's `editor` (each plugin) and `gui` (`os-plugkit`) features are
+  there and on by default, as upstream's, without making their dependencies optional.
+- Upstream's plugins tell the host of their own edits (`os-hostlink`'s `Edited`, an undo step there): Honeydew does not
+  answer it (as for any editor that never joined its strip, `to_host` gives 0), so those edits stay out of its undo,
+  as before; the song takes the plugin's state when it is saved (`plugins::store_states`).
 
 Beside them, Honeydew's own: `host-rfd`, rfd's `FileDialog` as far as the editors use it, which the plugins' manifests
 name `rfd`: rfd's dialog, or the host's picker where it answers (above). And nih-plug (`vendor/nih-plug`) gives an
@@ -196,6 +205,9 @@ To pull upstream fixes, diff each crate against the commit above; these are the 
 - `os-clap/src/lib.rs`: a block's event order and the events left for the next block are kept in the instance with
   their room, so that the CLAP host does not allocate on the audio thread for notes (`tests/rt_alloc.rs`). Marked
   `Honeydew (vendored change)`.
+- `os-clap/src/lib.rs` (#194, upstream's 9d5664e): a built-in Lemon plugin's state gets its length from the host, from
+  the bytes it has, whatever a song file says: nih-plug reserves the length a state claims, so a damaged one aborted
+  the app. Marked `Honeydew (vendored change)`.
 - `os-vst3/src/host.rs` also allows `unknown_lints`: Honeydew's CI pins Rust 1.91, which does not know the lint
   upstream allows there.
 - The manifests name their version, edition and license instead of Lemon's workspace keys, point at each other by

@@ -586,6 +586,12 @@ impl SampleCache {
         }
     }
 
+    /// Whether `slot`'s `STR1` render is still streaming in ([`StretchJob`]): the playlist pulses over its clip (#187).
+    pub fn rendering(&self, slot: &SamplerSlot) -> bool {
+        let key = SampleKey::of_slot(slot).and_then(|key| StretchKey::of_slot(slot, key));
+        key.is_some_and(|key| self.streams.contains_key(&key))
+    }
+
     /// What a pad playing `slot` plays: [`Self::slot`], or its render still streaming in ([`StretchJob`]).
     pub fn pad_sample(&self, slot: &SamplerSlot) -> Option<PadSample> {
         if let Some(sample) = self.slot(slot) {
@@ -3648,13 +3654,14 @@ pub(crate) mod tests {
         jobs.pop().unwrap()
     }
 
-    /// An audio clip slot on the built-in Kick stretched ×2, and a song playing it.
-    fn kick_x2() -> (SamplerSlot, Song) {
+    /// An audio clip slot on the built-in Kick stretched ×1.9, and a song playing it. (Past ×2 Signalsmith Stretch
+    /// randomises its phases, and these tests compare two renders.)
+    fn kick_stretched() -> (SamplerSlot, Song) {
         let mut slot = SamplerSlot {
             folder: "Built-in/Kick".into(),
             ..SamplerSlot::default()
         };
-        (slot.file.stretch_mode, slot.file.stretch_ratio) = (1, 2.0);
+        (slot.file.stretch_mode, slot.file.stretch_ratio) = (1, 1.9);
         let mut song = Song::default();
         song.add_channel(ChannelKind::AudioClip);
         let lane = &mut song.channels[1].lanes[0];
@@ -3665,9 +3672,9 @@ pub(crate) mod tests {
     #[test]
     fn a_stretch_job_goes_in_only_while_the_cache_holds_its_stream_and_over_the_budget_as_missing()
     {
-        // A pad on the built-in Kick, stretched ×2: its job renders from the cached sample.
+        // A pad on the built-in Kick, stretched ×1.9: its job renders from the cached sample.
         let key = SampleKey::Builtin("Built-in/Kick".into());
-        let (slot, song) = kick_x2();
+        let (slot, song) = kick_stretched();
         let mut cache = SampleCache::default();
         cache.load_sample(key.clone(), false, &|_| None);
         let bytes = pcm_bytes(&cache.get(&key).expect("decoded"));
@@ -3697,7 +3704,7 @@ pub(crate) mod tests {
             0,
             "none on this thread's cache walk"
         );
-        // Room for the sample but not its twice-as-long render: missing at once, with nothing to stream in.
+        // Room for the sample but not its longer render: missing at once, with nothing to stream in.
         let mut cache = SampleCache::with_max_bytes(bytes + 64);
         cache.load_sample(key.clone(), false, &|_| None);
         assert!(cache.get(&key).is_some());
@@ -3714,10 +3721,10 @@ pub(crate) mod tests {
         // whose whole render then replaces it.
         use honeydew_audio::drums::{PadSample, STREAM_FRAMES};
         let key = SampleKey::Builtin("Built-in/Kick".into());
-        let (slot, song) = kick_x2();
+        let (slot, song) = kick_stretched();
         let mut cache = SampleCache::default();
         cache.load_sample(key.clone(), false, &|_| None);
-        let whole = stretch(&cache.get(&key).expect("decoded"), 2.0, 0.0);
+        let whole = stretch(&cache.get(&key).expect("decoded"), 1.9, 0.0);
         assert!(whole.frames() > 2 * STREAM_FRAMES);
         let job = stream_job(&mut cache, &slot);
         let Some(PadSample::Streaming(stream)) = cache.pad_sample(&slot) else {
@@ -3752,7 +3759,7 @@ pub(crate) mod tests {
         // An undo to another ratio, a drumset or song load renders no whole buffer on the UI thread; an export's load
         // (and a worker's) renders one still streaming in, in its place.
         use honeydew_audio::drums::PadSample;
-        let (slot, song) = kick_x2();
+        let (slot, song) = kick_stretched();
         let mut cache = SampleCache::default();
         cache.load_live(&song, &song, &|_| None);
         assert_eq!(cache.renders(), 0);
@@ -3781,7 +3788,7 @@ pub(crate) mod tests {
     fn a_stretch_job_whose_stream_nobody_holds_stops_rendering() {
         // Quick increments or undo steps each start a render; one the cache and every engine have let go of
         // stops at its next chunk, with no render to land.
-        let (slot, song) = kick_x2();
+        let (slot, song) = kick_stretched();
         let mut cache = SampleCache::default();
         cache.load_live(&song, &song, &|_| None);
         let mut jobs = cache.take_jobs();

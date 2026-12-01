@@ -10,6 +10,9 @@ publish = false
 doctest = false
 
 [features]
+default = ["editor"]
+# The plugin's editor and the windows it opens in (upstream's; Honeydew builds it).
+editor = ["os-plugkit/gui"]
 # Honeydew (vendored addition): the editor draws into Honeydew's own window (`os-plugkit`'s `embed`).
 embed = ["os-plugkit/embed", "os-hostlink/embed"]
 

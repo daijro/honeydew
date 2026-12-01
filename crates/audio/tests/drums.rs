@@ -854,12 +854,13 @@ fn overlap_set_live_applies_from_the_next_hit() {
 
 #[test]
 fn a_stretch_streamed_in_pieces_renders_what_the_whole_stretch_renders() {
-    // The first 8192 frames at once, the rest streamed in.
+    // The first 8192 frames at once, the rest streamed in. (Past ×2 Signalsmith Stretch randomises its phases, so two
+    // renders differ there.)
     let source = SampleData {
         right: Some(sine(330.0, 30_011).left),
         ..sine(220.0, 30_011)
     };
-    for (ratio, semitones) in [(2.0, 0.0), (0.5, 3.0), (1.37, -5.0), (1.0, 7.0)] {
+    for (ratio, semitones) in [(1.9, 0.0), (0.5, 3.0), (1.37, -5.0), (1.0, 7.0)] {
         let whole = stretch(&source, ratio, semitones);
         let mut render = Stretching::new(&source, ratio, semitones);
         let stream = render.stream().clone();
@@ -872,13 +873,21 @@ fn a_stretch_streamed_in_pieces_renders_what_the_whole_stretch_renders() {
         }
         assert_eq!(render.finish(), whole, "x{ratio} {semitones} st");
     }
-    // Both channels render alike: a pitched stereo source whose right is its left renders a right that is its left.
+    // Both channels render alike: a pitched stereo source whose right is its left renders a right that is its left
+    // (to float rounding: Signalsmith Stretch predicts the right's phases from the left's).
     let twin = SampleData {
         right: Some(source.left.clone()),
         ..source.clone()
     };
     let whole = stretch(&twin, 1.37, -5.0);
-    assert_eq!(whole.right, Some(whole.left.clone()));
+    let right = whole.right.as_deref().unwrap();
+    assert!(
+        whole
+            .left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| close(*l, *r, 1e-3))
+    );
     // Nothing to render (the semitones round to 0): the source, all of it at once.
     let same = Stretching::new(&source, 1.0, 0.3);
     assert_eq!(same.stream().filled(), source.frames());
@@ -949,4 +958,53 @@ fn a_pad_without_a_sample_ends_the_voices_it_takes_over() {
     back.adopt(&gone, Some);
     assert_eq!(back.active_voices(0), 0);
     assert!(left(&mut back, 0, 256).iter().all(|&s| s == 0.0));
+}
+
+/// The share of `x`'s energy (Hann-windowed) within 4 DFT bins of each of `partials` (Hz).
+fn tonal_share(x: &[f32], partials: &[f32]) -> f64 {
+    let n = x.len();
+    let w: Vec<f64> = (x.iter().enumerate())
+        .map(|(i, v)| f64::from(*v) * (std::f64::consts::PI * i as f64 / n as f64).sin().powi(2))
+        .collect();
+    let bin = |k: usize| {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, v) in w.iter().enumerate() {
+            let a = std::f64::consts::TAU * (k * i % n) as f64 / n as f64;
+            (re, im) = (re + v * a.cos(), im - v * a.sin());
+        }
+        re * re + im * im
+    };
+    let near = |hz: &f32| {
+        let k = (hz * n as f32 / RATE).round() as usize;
+        k - 4..=k + 4
+    };
+    let tonal: f64 = partials.iter().flat_map(near).map(bin).sum();
+    tonal / (w.iter().map(|v| v * v).sum::<f64>() * n as f64 / 2.0)
+}
+
+#[test]
+fn a_synced_loop_stretches_to_its_length_and_keeps_its_tones() {
+    // #210: a stereo loop synced from 93 to 103 BPM, and ±20 %, renders at the new length with each channel's chord
+    // kept. WSOLA's grain seams (placed on the left only) spread them into a warble: 92 % and 70 % at 93 to 103.
+    let (left, right) = ([220.0, 277.18, 329.63], [146.83, 185.0, 392.0]);
+    let chord = |partials: [f32; 3]| -> Vec<f32> {
+        (0..88_200)
+            .map(|i| {
+                let t = i as f32 / RATE;
+                partials.iter().map(|hz| (TAU * hz * t).sin() / 3.0).sum()
+            })
+            .collect()
+    };
+    let source = SampleData {
+        right: Some(chord(right).into()),
+        ..mono(chord(left), RATE as u32)
+    };
+    for ratio in [93.0 / 103.0, 1.25, 0.8] {
+        let render = stretch(&source, ratio, 0.0);
+        assert_eq!(render.frames(), (88_200.0 * ratio).round() as usize);
+        let middle = 20_000..36_384;
+        let l = tonal_share(&render.left[middle.clone()], &left);
+        let r = tonal_share(&render.right.as_ref().unwrap()[middle], &right);
+        assert!(l > 0.99 && r > 0.99, "x{ratio}: {l} {r}");
+    }
 }

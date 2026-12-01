@@ -553,7 +553,9 @@ pub struct GmSynth {
     voices: [Voice; VOICES],
     /// The key table: keys down, for MONO's fallback and AUTO.
     held: [bool; 128],
-    /// The previously played key, where the next note's glide starts (none after reset).
+    /// The previously played key, where the next note's glide starts (none after reset). Honeydew change (#201): a
+    /// slide moves it to the highest held key plus the slide pitch, so the next note glides on from where the slide
+    /// left it.
     last_key: Option<f32>,
     serial: u64,
     wave_a: Option<Arc<Wavetable>>,
@@ -905,6 +907,7 @@ impl Instrument for GmSynth {
         let velocity = velocity.clamp(0.0, 1.0);
         let mono = self.params[SINGLE_VOICE] != 0.0;
         let glide_from = match self.last_key.replace(f32::from(key)) {
+            // AUTO (v31, on at any nonzero v): no glide unless another key is held.
             Some(last) if self.params[31] == 0.0 || others_held => last,
             _ => f32::from(key),
         };
@@ -992,7 +995,6 @@ impl Instrument for GmSynth {
 
     fn all_notes_off(&mut self) {
         self.held = [false; 128];
-        self.last_key = None;
         for voice in &mut self.voices {
             voice.release();
         }
@@ -1046,10 +1048,7 @@ impl Instrument for GmSynth {
             voice.slide = [p, finite(pan), finite(velocity)];
             voice.pan = pan_gains((voice.note_pan + voice.slide[1]).clamp(0.0, 1.0));
         }
-        if let Some(anchor) = (0..128u8)
-            .rev()
-            .find(|&k| self.held[usize::from(k)])
-        {
+        if let Some(anchor) = (0..128u8).rev().find(|&k| self.held[usize::from(k)]) {
             self.last_key = Some(f32::from(anchor) + p);
         }
     }

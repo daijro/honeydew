@@ -489,3 +489,14 @@ fn loop_continuous_loops_and_no_loop_ends() {
     assert!(looped > 0.4, "the loop plays on: {looped}");
     assert_eq!(tail("<region> sample=a.wav"), 0.0);
 }
+
+#[test]
+fn a_cc_moved_while_no_voice_sounds_is_where_it_went_for_the_next_note() {
+    // PR #189: with no voice on, the player skips its block, and its CCs' smoothing jumps to where they were going.
+    let mut player =
+        levels("<region> sample=64 key=60 volume_oncc30=-6.0206 volume_smoothcc30=1000");
+    player.set_controller(7 + 30, 1.0);
+    render(&mut player, 256);
+    player.note_on(60, 1.0, 0.5);
+    assert_eq!(sounding(&mut player, 64), 32);
+}

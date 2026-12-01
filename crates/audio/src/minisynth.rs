@@ -625,7 +625,8 @@ pub struct MiniSynth {
     voices: [Voice; VOICES],
     /// Note-on count, for the voices' start order.
     serial: u64,
-    /// The previously pressed key: every note-on glides from it (none after reset).
+    /// The previously pressed key: every note-on glides from it (none after reset). Honeydew change (#201): a slide
+    /// moves it to the highest held key plus the slide pitch, so the next note glides on from where the slide left it.
     last_key: Option<f32>,
     /// Each held key's velocity, or [`NOT_HELD`]: LEAD's legato and note-off fall back on held keys.
     held: [f32; 128],
@@ -892,7 +893,6 @@ impl MiniSynth {
 
     pub fn all_notes_off(&mut self) {
         self.held = [NOT_HELD; 128];
-        self.last_key = None;
         let (release, filter_release) = (
             amp_release_rate(self.params[25]),
             decay_rate(self.params[16]),

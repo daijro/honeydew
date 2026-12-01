@@ -450,7 +450,8 @@ pub struct DwSampler {
     /// Keys held, oldest first.
     held: [u8; 128],
     held_count: usize,
-    /// The last note's key, where the next glide starts.
+    /// The last note's key, where the next glide starts. Honeydew change (#201): a slide moves it to the highest held
+    /// key plus the slide pitch, so the next note glides on from where the slide left it.
     last: Option<f32>,
     rng: u32,
     bend: f32,
@@ -717,7 +718,6 @@ impl Instrument for DwSampler {
 
     fn all_notes_off(&mut self) {
         self.held_count = 0;
-        self.last = None;
         self.voices.iter_mut().for_each(Voice::release);
     }
 
@@ -918,7 +918,7 @@ impl Instrument for DwSampler {
             self.last = Some(f32::from(anchor) + p);
         }
     }
-    
+
     /// PB Range, as the panel's codec reads it: round(12v) within 1…12.
     fn set_setting(&mut self, key: u32, value: f32) {
         if key == PB_RANGE_SETTING && value.is_finite() {

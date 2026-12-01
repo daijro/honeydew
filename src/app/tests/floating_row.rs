@@ -56,6 +56,21 @@ fn every_editor_hides_its_floating_row_on_a_zoom_and_shows_it_again_on_the_selec
 }
 
 #[test]
+fn the_playlists_copy_closes_the_row_and_flashes_copied() {
+    // A Honeydew change (0.5.6): the row stayed after Copy, with no word that it copied.
+    let mut rig = Rig::with_drums_and_synth();
+    rig.app.song.channels[2].lanes[0].add_clip(0, 16.0);
+    rig.frame(vec![]);
+    rig.click(lane(2));
+    rig.frame(vec![]);
+    rig.click_id(egui::Id::new(("clip_button", 0_usize)));
+    rig.frame(vec![]);
+    assert_eq!(rig.app.main_screen.clips.selected, None);
+    assert!(!rig.painted("Copy"), "the row closed");
+    assert!(rig.painted(crate::ui::clips::COPIED), "the flash");
+}
+
+#[test]
 fn the_playlists_row_waits_at_the_grids_right_edge_while_the_selected_copy_is_past_it() {
     // Horizontally off-screen, the row is held at the viewport edge (x = … right edge − W). The
     // grid is x 48..1170; a beat is 38.4 points; the 6-button row is 307.2 wide (51.2 a button), its buttons 44.8 across.

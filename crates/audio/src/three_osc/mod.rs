@@ -329,7 +329,8 @@ struct Pool {
     /// D (TDIV byte 0).
     d: f32,
     order: u64,
-    /// The pitch, velocity and pan of the last note started or glided to (Porta glides all three).
+    /// The pitch, velocity and pan of the last note started or glided to (Porta glides all three). Honeydew change
+    /// (#201): a slide moves it to the highest held voice plus the slide's offsets.
     last: Option<[f32; 3]>,
     rng: u32,
 }
@@ -566,7 +567,6 @@ impl ThreeOsc {
             }
         }
         if std::mem::take(&mut self.all_off) {
-            pool.last = None;
             sched.reset();
             pool.held.clear();
             for v in pool.voices.iter_mut().filter(|v| v.active) {
@@ -637,7 +637,6 @@ impl Instrument for ThreeOsc {
         self.keys.clear();
         self.slide = None;
         self.all_off = true;
-        self.pool.last = None;
     }
 
     fn reset(&mut self) {

@@ -214,6 +214,8 @@ pub struct Output {
     pub play: bool,
     /// The playhead knob's drop: seek to this song tick, playing or stopped, as the playlist's knob does.
     pub dropped: Option<u64>,
+    /// The floating row's `Copy` filled the clipboard and deselected: the host flashes [`crate::ui::clips::COPIED`].
+    pub copied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -582,7 +584,12 @@ impl AutomationEditor {
             .show(ui, "automation_button", selection, grid_view, &OPS, cx)
         {
             match i {
-                0 => set_clipboard(ui.ctx(), points::copy(&pts, &self.sel, max)),
+                // A Honeydew change (0.5.6): `Copy` closes the row, and the host flashes that it copied.
+                0 => {
+                    set_clipboard(ui.ctx(), points::copy(&pts, &self.sel, max));
+                    self.sel.fill(false);
+                    out.copied = true;
+                }
                 1 => {
                     let keep = (pts.iter().zip(&self.sel)).filter(|(_, s)| !**s);
                     let keep: Vec<Point> = keep.map(|(p, _)| *p).collect();
@@ -1457,7 +1464,8 @@ fn region_op(pts: &mut Vec<Point>, op: RegionOp, range: TimeRange, p: u32, loop_
         | RegionOp::Normalize
         | RegionOp::FadeIn
         | RegionOp::FadeOut
-        | RegionOp::Section => {}
+        | RegionOp::Section
+        | RegionOp::DetectKey => {}
     }
 }
 

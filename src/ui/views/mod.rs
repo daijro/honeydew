@@ -864,6 +864,62 @@ pub fn busy_abort(ctx: &egui::Context, cx: &UiCtx, title: &str) -> bool {
     busy_screen(ctx, cx, title, true)
 }
 
+/// Over a [`busy`] screen titled `title` (Honeydew change, #198): a progress bar, `done` (0 to 1) of it filled, 0.5 U
+/// under the title, `caption` (dim, FontSize 8) under it, and [`busy_abort`]'s X. Returns whether the X was clicked.
+pub fn busy_progress(
+    ctx: &egui::Context,
+    cx: &UiCtx,
+    title: &str,
+    done: f32,
+    caption: &str,
+) -> bool {
+    let (screen, m, c) = (ctx.content_rect(), cx.m, &cx.theme.colors);
+    let ink = c.text.to_color32();
+    let mut aborted = false;
+    egui::Area::new(egui::Id::new("busy progress"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let painter = ctx.layer_painter(ui.layer_id());
+            // The title block's height as `busy` lays it out, centred on the screen.
+            let font = m.font_id(crate::metrics::FontSize::Pt12);
+            let title_h = painter
+                .layout(title.to_owned(), font, ink, f32::INFINITY)
+                .size()
+                .y;
+            let w = m.round_px(m.u(10.0).min(screen.width() - m.u(2.0)));
+            let left = m.round_px(screen.center().x - w / 2.0);
+            let top = m.round_px(screen.center().y + title_h / 2.0 + m.u(0.5));
+            let bar = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, 2.0 * m.t()));
+            painter.rect_filled(bar, 0.0, ink.gamma_multiply(0.18));
+            let fill = m.round_px(w * done.clamp(0.0, 1.0));
+            painter.rect_filled(bar.with_max_x(left + fill), 0.0, ink);
+            let at = egui::pos2(screen.center().x, bar.bottom() + m.u(0.25));
+            let font = m.font_id(crate::metrics::FontSize::Pt8);
+            painter.text(
+                at,
+                egui::Align2::CENTER_TOP,
+                caption,
+                font,
+                ink.gamma_multiply(0.6),
+            );
+            // `busy_abort`'s X.
+            let inset = m.u(0.25);
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(screen.right() - inset - m.u(1.5), screen.top() + inset),
+                egui::Vec2::splat(m.u(1.5)),
+            );
+            let bg = c.background.to_color32();
+            let id = egui::Id::new("busy progress abort");
+            let x = crate::ui::buttons::filled_circle_button(ui, id, cell.center(), m.u(1.2), bg);
+            crate::icons::draw_icon(&painter, cell, crate::icons::IconId::Close, ink, 0.7, m);
+            aborted = x.clicked();
+        });
+    aborted
+}
+
 fn busy_screen(ctx: &egui::Context, cx: &UiCtx, title: &str, abort: bool) -> bool {
     let screen = ctx.content_rect();
     let mut aborted = false;

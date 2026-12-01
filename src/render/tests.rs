@@ -232,9 +232,14 @@ fn each_pass_steps_one_block_at_a_time() {
     while !render.step(1) {
         steps += 1;
     }
-    // The block at the range end is split there.
-    let blocks = frames(4.0).div_ceil(BLOCK) + (30 * RATE as usize).div_ceil(BLOCK);
-    assert_eq!(steps, blocks);
+    // The block at the range end is split there. The echoes ring on past the 2 s a silent tail takes, and the tail
+    // ends 2 s after they fall silent, before its 30 s are out.
+    let range = frames(4.0).div_ceil(BLOCK);
+    let tail = |secs: usize| (secs * RATE as usize).div_ceil(BLOCK);
+    assert!(
+        range + tail(2) < steps && steps < range + tail(30),
+        "{steps}"
+    );
     // Pass 2 renders a block a step, up to the last audible frame, and hands out what it has in full blocks.
     let mut stream = render.finish().unwrap();
     let (mut steps, mut audio) = (0, [Vec::<f32>::new(), Vec::new()]);
@@ -253,6 +258,20 @@ fn each_pass_steps_one_block_at_a_time() {
         steps == blocks || steps == blocks + 1,
         "{steps} for {blocks}"
     );
+}
+
+#[test]
+fn a_silent_tail_ends_after_two_seconds() {
+    // The note ends at beat 1 of the one-bar range: the tail is silent from its start.
+    let leave = spec(RenderRange::Full, Remainder::Leave);
+    let mut render = Render::new(&note_song(0, 2.0), &SampleCache::default(), leave).unwrap();
+    let mut steps = 1;
+    while !render.step(1) {
+        steps += 1;
+    }
+    // The range's blocks (the one at its end split there), then 2 s of the tail in whole blocks, not 30 s.
+    let blocks = frames(4.0).div_ceil(BLOCK) + (2 * RATE as usize).div_ceil(BLOCK);
+    assert_eq!(steps, blocks);
 }
 
 #[test]
@@ -319,7 +338,8 @@ fn process(
     range: usize,
     spec: &RenderSpec,
 ) -> Result<[Vec<f32>; 2], RenderError> {
-    let want = super::process(audio.clone(), range, spec);
+    let tail = audio[0].len() - range;
+    let want = super::process(audio.clone(), range, tail, spec);
     let got = streamed(audio, range, spec);
     assert_eq!(format!("{got:?}"), format!("{want:?}"), "{spec:?}");
     want

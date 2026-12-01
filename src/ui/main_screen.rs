@@ -4211,6 +4211,36 @@ mod tests {
     }
 
     #[test]
+    fn the_selected_audio_clips_fade_handle_takes_a_drag_from_over_its_top_corner_and_the_body_still_moves()
+     {
+        // 0.5.6, on a phone: a drag meant for a fade handle moved or trimmed the clip. The fade handles show on
+        // the selected clip only, and their zones reach 0.75 U over the track above, before anything else there.
+        use crate::song::points::{self, PointKey};
+        let mut song = with_audio();
+        song.channels[3].lanes[0].clips[0].file.sample =
+            Some(Box::new(crate::song::SamplerSlot::default()));
+        let mut rig = Rig::new(song);
+        // The audio clip (beats 0 … 4 of track 3) has its top edge at y 241: 11 points over it, 0.4 U in from its
+        // start, is the MiniSynth track's empty space.
+        let over = pos2(GRID_X + 12.0, 230.0);
+        let vol = |rig: &Rig| {
+            let pts = points::points(&rig.clips(3)[0], PointKey::Envelope(0));
+            pts.iter().map(|p| (p.tick, p.value)).collect::<Vec<_>>()
+        };
+        // Selected: a fade-in of the beat the finger moved, from 0 up to the slot's Level, the clip where it was.
+        rig.click(pos2(120.0, 272.0));
+        rig.frames(vec![vec![]; 3]);
+        rig.drag(over, over + vec2(BEAT_PT, 0.0));
+        let level = points::raw(crate::song::SamplerSlot::default().params[0]);
+        assert_eq!(vol(&rig), [(0, 0), (PPQ, level)]);
+        assert_eq!(rig.clips(3)[0].start_tick, 0);
+        // A drag on its body under the zone still moves it.
+        let body = pos2(120.0, 290.0);
+        rig.drag(body, body + vec2(BEAT_PT, 0.0));
+        assert_eq!(rig.clips(3)[0].start_tick, PPQ);
+    }
+
+    #[test]
     fn the_third_handles_drag_stretches_a_decodable_sample_on_release() {
         // 2 s of silence at 44.1 kHz in the user folder, at 120 BPM: 4 beats, the audio clip's whole loop. Its third
         // handle (the bar under its right end) dragged two beats on: the end law (6 beats), then on release the audio
@@ -5141,7 +5171,8 @@ mod tests {
         );
     }
 
-    /// `Copy` fills the clipboard and edits nothing; `Duplicate` (#68) puts the copy right after.
+    /// `Copy` fills the clipboard, edits nothing and deselects (a Honeydew change, 0.5.6); `Duplicate` (#68) puts the
+    /// copy right after.
     #[test]
     fn copy_duplicate_snap_and_delete_edit_the_song_and_edit_opens_the_editor() {
         let button = |i: usize| Id::new(("clip_button", i));
@@ -5150,6 +5181,9 @@ mod tests {
         rig.frame(vec![]);
         assert_eq!(rig.click_id(button(0)).0, None);
         assert_eq!(rig.clips(2).len(), 1);
+        assert_eq!(rig.screen.clips.selected, None);
+        rig.click(CLIP);
+        rig.frame(vec![]);
         assert_eq!(rig.click_id(button(1)).0, Some(SongEdit::Final));
         let starts: Vec<_> = rig.clips(2).iter().map(|c| (c.id, c.start_tick)).collect();
         assert_eq!(starts, [(1, 512), (2, 1024)]);
@@ -6979,11 +7013,10 @@ mod tests {
         assert_eq!(rig.paste(), None);
         rig.right_click(EMPTY_2);
         assert!(rig.paste().is_some());
-        // The clip copied (the clipboard alone), then deselected.
+        // The clip copied (the clipboard alone), which deselects it (a Honeydew addition, 0.5.6).
         rig.click(CLIP);
         rig.frame(vec![]);
         assert_eq!(rig.click_id(Id::new(("clip_button", 0_usize))).0, None);
-        rig.click(EMPTY_2 + vec2(BEAT_PT, 0.0));
         assert_eq!(rig.screen.clips.selected, None);
         let held_at = EMPTY_2 + vec2(BEAT_PT, 10.0);
         rig.frames(vec![

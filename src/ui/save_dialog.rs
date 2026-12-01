@@ -20,7 +20,9 @@
 //! the render page: the title `<name>.<ext>` (with Split on, the stems' folder `<name> - Multitrack <ext>`) over a dim
 //! `Estimated length:`, the `Normalize level` and `High quality` toggles on the left, `Split mixer tracks` (and, only
 //! while it is on, `Enable master FX`) on the right, the range and remainder spinners side by side in the centre under
-//! their captions `Range` and `Tail`, `Render` under them, and `Back` (the arrow icon) left of the close X. The band is
+//! their captions `Range` and `Tail`, `Render` under them, and `Back` (the arrow icon) left of the close X. Honeydew's
+//! own `Sample rate` spinner (#181: `Project`, the project's rate, or 44,100 or 48,000 Hz) sits under the left toggles,
+//! `Render` level with its value, and the band grows for it; on a narrow band it is the third spinner of their row. The band is
 //! modal: a backdrop under it takes every click elsewhere, and only the close X, Escape, `Save` (or Enter in the field),
 //! `Send` and `Render` end it.
 //!
@@ -53,6 +55,9 @@ const FLM_DESCRIPTION: &str = "Project (.flm)";
 /// The range spinner's and the remainder spinner's items, in order.
 const RANGES: [&str; 3] = ["Full song", "Trim initial silence", "Selection"];
 const REMAINDERS: [&str; 3] = ["Leave remainder", "Cut remainder", "Wrap remainder"];
+/// The `Sample rate` spinner's items (#181), and the rates they render at: 0 is the project's.
+const RATES: [&str; 3] = ["Project", "44,100 Hz", "48,000 Hz"];
+pub const EXPORT_RATES: [u32; 3] = [0, 44_100, 48_000];
 /// The `Estimated length:` line's alpha: dim, but not the disabled look.
 const DIM_ALPHA: f32 = 0.5;
 /// A format tab's light under the mouse, and the divider: `text` at these alphas.
@@ -200,6 +205,8 @@ pub struct RenderPage {
     pub split: bool,
     /// `Enable master FX`: shown only while `split` is on, and kept while hidden.
     pub master_effects: bool,
+    /// `Sample rate` (#181): one of [`EXPORT_RATES`], 0 for the project's rate.
+    pub rate: u32,
 }
 
 impl RenderPage {
@@ -297,7 +304,7 @@ impl SaveDialog {
             Page::Formats if self.shows_version() => l.save_version,
             Page::Formats if self.shows_toggle() => l.flp_audio,
             Page::Formats => l.save,
-            Page::Render => l.render,
+            Page::Render => l.render.union(l.rate),
         });
         let id = Id::new("save_dialog");
         // The dialog base: the screen dimmed at α 0.6, then a `moduleFill` band, from the first frame; below the band
@@ -576,6 +583,18 @@ impl SaveDialog {
             &[],
         );
         r.remainder = [Remainder::Leave, Remainder::Cut, Remainder::Wrap][remainder];
+        let mut rate = EXPORT_RATES.iter().position(|&x| x == r.rate).unwrap_or(0);
+        spinner(
+            ui,
+            cx,
+            id.with("rate"),
+            l.rate,
+            "Sample rate",
+            &RATES,
+            &mut rate,
+            &[],
+        );
+        r.rate = EXPORT_RATES[rate];
 
         let back = ui.interact(l.back, id.with("back"), Sense::click());
         draw_icon(ui.painter(), l.back, IconId::Previous, text, 0.7, m);
@@ -668,6 +687,9 @@ pub struct DialogLayout {
     /// The range and the remainder spinner, side by side, without their caption strip above: between the toggle
     /// columns, or on a narrow band on their own row under the toggles, `Render` under them.
     pub spinners: [Rect; 2],
+    /// The `Sample rate` spinner without its caption strip: under the left toggles, or on a narrow band the third of the
+    /// spinners' row.
+    pub rate: Rect,
     pub render: Rect,
     /// `Back`, the arrow icon in a square the close X's size, left of it.
     pub back: Rect,
@@ -741,15 +763,15 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
     };
     let spinners = match stacked {
         true => {
-            let w = (band.width() / m.u(1.0) - 2.0 * EDGE_INSET - SPINNER_GAP) / 2.0;
+            let w = (band.width() / m.u(1.0) - 2.0 * EDGE_INSET - 2.0 * SPINNER_GAP) / 3.0;
             row(
                 (SPINNER_ROW.0 + drop, SPINNER_ROW.1),
                 w.min(SPINNER_W),
                 SPINNER_GAP,
-                2,
+                3,
             )
         }
-        false => side_by_side,
+        false => side_by_side.clone(),
     };
     // ponytail: the meeting columns need a 12.75 U band; phones are 13 U and wider at 100 % (U = 1/6 inch).
     let (toggle_left, toggle_right) = match stacked {
@@ -758,6 +780,28 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
             (mid - half - toggle_w, mid + half)
         }
         false => (left, right),
+    };
+    // `Sample rate` under the left toggles, its caption strip right under them, `Render` level with its value.
+    let (rate, render) = match stacked {
+        true => (
+            spinners[2],
+            row((BUTTON_ROW.0 + drop, BUTTON_ROW.1), BUTTON_W, 0.0, 1)[0],
+        ),
+        false => {
+            let below = TOGGLE_ROWS[1].0 + TOGGLE_ROWS[1].1 + STRIP_H;
+            let rate = Rect::from_min_size(
+                pos2(
+                    m.round_px(toggle_left + (toggle_w - side_by_side[0].width()) / 2.0),
+                    top(below),
+                ),
+                side_by_side[0].size(),
+            );
+            let render = (
+                below + SPINNER_ROW.1 / 2.0 - BUTTON_ROW.1 / 2.0,
+                BUTTON_ROW.1,
+            );
+            (rate, row(render, BUTTON_W, 0.0, 1)[0])
+        }
     };
     let back = close.translate(vec2(-m.round_px(m.u(CLOSE_D + BACK_GAP)), 0.0));
     // The title lines: centred, and clear of `Back` by the same gap.
@@ -822,7 +866,8 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
             toggle(toggle_right, TOGGLE_ROWS[1]),
         ],
         spinners: [spinners[0], spinners[1]],
-        render: row((BUTTON_ROW.0 + drop, BUTTON_ROW.1), BUTTON_W, 0.0, 1)[0],
+        rate,
+        render,
         back,
     }
 }
@@ -911,6 +956,7 @@ mod tests {
             high_quality: true,
             split: true,
             master_effects: true,
+            rate: 48_000,
         };
         assert_eq!(
             last.reopened(),
@@ -944,6 +990,7 @@ mod tests {
         all.extend(l.formats.map(|r| ("format", r)));
         all.extend(l.toggles.map(|r| ("toggle", r)));
         all.extend(l.spinners.map(|r| ("spinner", r)));
+        all.push(("rate", l.rate));
         all
     }
 
@@ -952,8 +999,10 @@ mod tests {
         let l = layout(SCREEN, &metrics());
         assert_eq!(l.band.x_range(), egui::Rangef::new(265.0, 905.0));
         assert_eq!(l.band.center().y, SCREEN.center().y);
+        // The render page's band grows for `Sample rate` (#181).
+        let drawn = l.band_for(l.render.union(l.rate));
         for (what, r) in rects(&l) {
-            assert!(l.band.contains_rect(r), "{what} {r:?} is outside the band");
+            assert!(drawn.contains_rect(r), "{what} {r:?} is outside the band");
         }
         // Centred: the field, the format row and the button pair.
         let mid = SCREEN.center().x;
@@ -983,8 +1032,9 @@ mod tests {
             let m = Metrics::from_pixels_per_point(ppp, DEFAULT_UI_SCALE);
             let l = layout(screen, &m);
             let mid = screen.center().x;
+            let drawn = l.band_for(l.render.union(l.rate));
             for (what, r) in rects(&l) {
-                assert!(l.band.contains_rect(r), "{what} {r:?} is outside the band");
+                assert!(drawn.contains_rect(r), "{what} {r:?} is outside the band");
             }
             // Title over the estimate, both centred, above everything else.
             assert_eq!(l.heading.center().x, mid);
@@ -1153,9 +1203,9 @@ mod tests {
             let strip = |r: Rect| r.with_min_y(r.top() - STRIP_H * U);
             let mut all = l.toggles.to_vec();
             all.extend(l.spinners.map(strip));
-            all.push(l.render);
+            all.extend([strip(l.rate), l.render]);
             for (i, a) in all.iter().enumerate() {
-                let band = l.band_for(l.render);
+                let band = l.band_for(l.render.union(l.rate));
                 assert!(
                     band.contains_rect(*a),
                     "{a:?} is outside {band:?} on {screen:?}"
@@ -1167,7 +1217,7 @@ mod tests {
                     );
                 }
             }
-            for r in l.spinners {
+            for r in l.spinners.into_iter().chain([l.rate]) {
                 assert!(
                     r.width() >= SPINNER_MIN_W * U,
                     "{r:?} is too narrow on {screen:?}"
@@ -1267,9 +1317,13 @@ mod tests {
         rig.save_as(Wav);
         assert_eq!(rig.click(l.toggles[0].center()), None);
         assert_eq!(rig.click(l.toggles[1].center()), None);
+        // `Sample rate`'s `v`: from the project's rate to 44,100 Hz (#181).
+        let down = pos2(l.rate.center().x, l.rate.bottom() - 0.25 * U);
+        assert_eq!(rig.click(down), None);
         let expected = RenderPage {
             normalize: true,
             high_quality: true,
+            rate: 44_100,
             ..RenderPage::default()
         };
         assert_eq!(rig.dialog.render, expected);
@@ -1557,19 +1611,21 @@ mod tests {
     fn the_dialog_base_dims_the_screen_then_fills_the_band_with_module_fill() {
         let l = layout(SCREEN, &metrics());
         let colors = theme_by_id(0).colors;
-        let base = |rig: &mut Rig| {
+        let band_base = |rig: &mut Rig, band: Rect| {
             let (_, shapes) = rig.run(vec![]);
             crate::ui::dialog::assert_base(
                 &crate::ui::dialog::painted_rects(&shapes),
                 &colors,
                 SCREEN,
-                l.band,
+                band,
             );
         };
+        let base = |rig: &mut Rig| band_base(rig, l.band);
         base(&mut Rig::new());
         let mut render = Rig::new();
         render.dialog.page = Page::Render;
-        base(&mut render);
+        // Grown for `Sample rate` (#181).
+        band_base(&mut render, l.band_for(l.render.union(l.rate)));
         base(&mut Rig::with(SaveDialog {
             preset: Some(PresetKind::Rack),
             ..SaveDialog::new("Rack")

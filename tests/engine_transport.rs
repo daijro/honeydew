@@ -288,6 +288,8 @@ fn an_effects_analysis_and_input_peak_reach_its_meter() {
         honeydew_audio::analysis::limiter(engine.analysis(meter)).unwrap()
     };
     assert!(history(&engine).input.iter().all(|&f| f == 0.0));
+    // Its panel shows it: an unwatched effect keeps no history (0.5.6, #183).
+    engine.set_setting(1, id, honeydew_audio::analysis::WATCH, 1.0);
     engine.note_on(1, 69, 1.0);
     engine.play();
     render(&mut engine, 48_000 / 4, 512);

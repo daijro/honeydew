@@ -3,7 +3,7 @@
 //! A render runs the song twice, so that its memory does not grow with the song. [`Render::new`] builds a
 //! [`SongAudioEngine`] for a copy of the song at the engine rate, seeks to the range start and plays
 //! (no loop, no metronome). Pass 1, [`Render::step`], renders 1024-frame blocks of the range and then,
-//! unless the remainder is `Cut`, a 30 s tail, and keeps only what the processing pass (tail fade, the 16-bit
+//! unless the remainder is `Cut`, a tail of up to 30 s, which ends once it has been silent for 2 s (#198), and keeps only what the processing pass (tail fade, the 16-bit
 //! intermediate, remainder, trim, normalize) needs to know. [`Render::finish`] builds the engine again: pass 2,
 //! [`Stream::step`], renders the same audio and hands it out processed, block by block, to the encoder. The app runs
 //! both in time slices.
@@ -64,6 +64,8 @@ pub enum RenderError {
     TooLong,
     /// The web's archive of the stems could not be made (past zip's 4 GiB).
     Archive,
+    /// The export's worker thread stopped (a panic there), with the job.
+    Stopped,
 }
 
 /// The engine renders in blocks of this many frames.
@@ -72,6 +74,11 @@ const BLOCK: usize = 1024;
 const AUDIBLE: f32 = 0.001;
 /// The tail rendered after the range end, faded out over its length.
 const TAIL_SECS: usize = 30;
+/// Honeydew change (#198): the tail ends once its frames have been below [`SILENT`] this long. The longest delay line
+/// (1.5 s) echoes within it.
+const QUIET_SECS: usize = 2;
+/// −90.3 dBFS: a tail frame below it on both channels is silence, which the 16-bit intermediate stores as 0.
+const SILENT: f32 = 1.0 / 32_768.0;
 
 /// The longest range rendered, in seconds (from when the whole render was held in memory).
 pub const MAX_SECS: u32 = 30 * 60;
@@ -264,7 +271,7 @@ impl Render {
             Remainder::Leave | Remainder::Wrap => TAIL_SECS * spec.rate as usize,
         };
         Ok(Self {
-            pass: Pass::new(engine, range, tail, range + tail, spec.high_quality),
+            pass: Pass::new(engine, range, tail, range + tail, &spec),
             song,
             samples: samples.clone(),
             spec,
@@ -288,6 +295,12 @@ impl Render {
         self.pass.ended()
     }
 
+    /// How far pass 1 is, 0 to 1: the range rendered (the tail, which ends after 2 s of silence, counts 2 s).
+    pub fn progress(&self) -> f32 {
+        let pass = &self.pass;
+        progress(pass, (pass.range + pass.hush).min(pass.end))
+    }
+
     /// Renders what is left of pass 1 and starts pass 2: `Silent` when no frame the stream would hand out is audible.
     /// `Leave` hands out the frames up to the last audible one (a selection at least its range), from the first with
     /// a sample ≠ 0 with `TrimSilence`; `Cut` and `Wrap` the range.
@@ -307,7 +320,7 @@ impl Render {
         drop(pass);
         let engine = engine(&song, &samples, spec.rate, tick)?;
         Ok(Stream {
-            pass: Pass::new(engine, range, tail, end, spec.high_quality),
+            pass: Pass::new(engine, range, tail, end, &spec),
             start,
             head: kept.head,
             peak: spec.normalize.then_some(kept.peak),
@@ -367,6 +380,19 @@ impl Stream {
     pub fn done(&self) -> bool {
         self.pass.ended() && self.out[0].len() == self.handed
     }
+
+    /// How far pass 2 is, 0 to 1.
+    pub fn progress(&self) -> f32 {
+        progress(&self.pass, self.pass.end)
+    }
+}
+
+/// `pass`'s frames rendered over `of`, at most 1; 1 once it ended.
+fn progress(pass: &Pass, of: usize) -> f32 {
+    match pass.ended() {
+        true => 1.0,
+        false => (pass.done as f32 / of.max(1) as f32).min(1.0),
+    }
 }
 
 /// The engine for `song` (the render's copy) at `rate` Hz, seeked to tick `start` and playing straight through: no
@@ -388,9 +414,10 @@ fn engine(
     Ok(engine)
 }
 
-/// One run of the engine over the range and its tail, up to frame `end`, in whole [`BLOCK`]-frame blocks from the range
-/// start and again from its end, where the transport halts. Each block comes faded in the tail and through the 16-bit
-/// intermediate. The engine is deterministic, so two runs render the same bits as far as both go.
+/// One run of the engine over the range and its tail, up to frame `end` or [`QUIET_SECS`] of silence in the tail, in
+/// whole [`BLOCK`]-frame blocks from the range start and again from its end, where the transport halts. Each block comes
+/// faded in the tail and through the 16-bit intermediate. The engine is deterministic, so two runs render the same bits
+/// as far as both go.
 struct Pass {
     engine: SongAudioEngine,
     /// The interleaved block the engine renders into.
@@ -402,10 +429,19 @@ struct Pass {
     /// Frames to render: the last block may run past it.
     end: usize,
     high_quality: bool,
+    /// The tail's silent frames in a row, and how many end it.
+    quiet: usize,
+    hush: usize,
 }
 
 impl Pass {
-    fn new(engine: SongAudioEngine, range: usize, tail: usize, end: usize, hq: bool) -> Self {
+    fn new(
+        engine: SongAudioEngine,
+        range: usize,
+        tail: usize,
+        end: usize,
+        spec: &RenderSpec,
+    ) -> Self {
         Self {
             engine,
             block: vec![0.0; 2 * BLOCK],
@@ -413,7 +449,9 @@ impl Pass {
             range,
             tail,
             end,
-            high_quality: hq,
+            high_quality: spec.high_quality,
+            quiet: 0,
+            hush: QUIET_SECS * spec.rate.max(1) as usize,
         }
     }
 
@@ -435,16 +473,25 @@ impl Pass {
         let block = &mut self.block[..2 * frames];
         self.engine.render(block, 2);
         for (frame, f) in block.as_chunks_mut::<2>().0.iter_mut().zip(done..) {
-            for x in frame {
+            for x in frame.iter_mut() {
                 *x = shape(*x, f, self.range, self.tail, self.high_quality);
             }
+            self.quiet = quiet(self.quiet, f >= self.range, frame);
         }
         self.done += frames;
         Some((done, block))
     }
 
     fn ended(&self) -> bool {
-        self.done >= self.end
+        self.done >= self.end || self.quiet >= self.hush
+    }
+}
+
+/// The tail's silent frames in a row after `frame` (processed), `in_tail` or not.
+fn quiet(before: usize, in_tail: bool, frame: &[f32; 2]) -> usize {
+    match in_tail && frame.iter().all(|x| x.abs() < SILENT) {
+        true => before + 1,
+        false => 0,
     }
 }
 
@@ -496,9 +543,10 @@ pub(crate) fn single_pass(
 ) -> Result<[Vec<f32>; 2], RenderError> {
     let render = Render::new(song, samples, spec)?;
     let (mut pass, spec) = (render.pass, render.spec);
-    let (range, total) = (pass.range, pass.end);
+    let (range, tail, total) = (pass.range, pass.tail, pass.end);
     let mut audio = [Vec::new(), Vec::new()];
-    while audio[0].len() < total {
+    // The tail ends after 2 s of silence, as the passes' does.
+    while !pass.ended() {
         let done = audio[0].len();
         if done == range {
             pass.engine.halt();
@@ -507,23 +555,29 @@ pub(crate) fn single_pass(
         let frames = (end - done).min(BLOCK);
         let block = &mut pass.block[..2 * frames];
         pass.engine.render(block, 2);
+        for (frame, f) in block.as_chunks::<2>().0.iter().zip(done..) {
+            let shaped = frame.map(|x| shape(x, f, range, tail, spec.high_quality));
+            pass.quiet = quiet(pass.quiet, f >= range, &shaped);
+        }
+        pass.done += frames;
         let [left, right] = &mut audio;
         left.extend(block.iter().step_by(2));
         right.extend(block.iter().skip(1).step_by(2));
     }
-    process(audio, range, &spec)
+    process(audio, range, tail, &spec)
 }
 
-/// The oracle's processing pass over the rendered range (`range` frames) and its tail (the rest of `audio`).
+/// The oracle's processing pass over the rendered range (`range` frames) and its tail (the rest of `audio`, a `tail`
+/// frames long one that may have ended early).
 #[cfg(test)]
 fn process(
     mut audio: [Vec<f32>; 2],
     range: usize,
+    tail: usize,
     spec: &RenderSpec,
 ) -> Result<[Vec<f32>; 2], RenderError> {
     for channel in &mut audio {
         // The tail fades out linearly over its whole length: gain 1 − t/30 s.
-        let tail = channel.len() - range;
         for (t, x) in channel[range..].iter_mut().enumerate() {
             *x *= 1.0 - t as f32 / tail as f32;
         }

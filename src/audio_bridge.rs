@@ -85,6 +85,9 @@ impl SongAudioBridge {
                 };
                 let mut effect = AudioEffect::new(module.type_id, sample_rate)
                     .map_err(SongAudioError::Effect)?;
+                // No panel shows it until the rack says one does (`analysis::WATCH`): its analysis rests, and silent it
+                // may sleep (PR #189).
+                effect.watch(0.0);
                 // Off the audio thread, for the song tempo: an edit's engine (a tempo drag's end) hands it to the running
                 // effect it takes over, and a dragged tempo never resizes it (`AudioEffect::configure_tempo`).
                 effect

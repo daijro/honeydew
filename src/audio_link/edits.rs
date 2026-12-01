@@ -689,9 +689,10 @@ mod tests {
         let rec = Recorder::default();
         let mut link = playing(&rec, &song);
         rendered(&rec, 1.0);
+        // ×1.9: past ×2 Signalsmith Stretch randomises its phases, and the reference renders it again.
         let mut stretched = song.clone();
         let slot = &mut stretched.channels[1].drum_kit.as_mut().unwrap().slots[0];
-        (slot.file.stretch_ratio, slot.file.stretch_mode) = (2.0, 1);
+        (slot.file.stretch_ratio, slot.file.stretch_mode) = (1.9, 1);
         assert!(link.replace_song(&stretched, true, tick(&rec), &read));
         assert_eq!(rec.take(), ["ReplaceSong adopting no-resync", "Play"]);
         // The new render streams in (its first frames are the build's): its worker fills the very buffer the voice

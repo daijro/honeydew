@@ -595,6 +595,9 @@ pub struct Plugin {
     /// The render extension (offline or realtime), if the plugin has one.
     render: *const clap_plugin_render,
     offline: bool,
+    /// Honeydew (vendored change, upstream's 9d5664e): linked into this program ([`Library::from_entry`]): a Lemon
+    /// plugin, whose state the host frames itself ([`Plugin::load_state`]).
+    linked: bool,
     /// The voice-info extension (the plugin's polyphony), if it has one.
     voice_info: *const clap_plugin_voice_info,
     /// The voices it plays, from the notes sent and the voice ends it reports.
@@ -839,6 +842,7 @@ impl Plugin {
             let note_out = note_ports.as_ref().and_then(|p| p.count).is_some_and(|count| count(plugin, false) > 0);
             let ranges = params::read_ranges(params, plugin);
             Ok(Plugin {
+                linked: lib._lib.is_none(),
                 desc,
                 plugin,
                 gui,
@@ -1308,6 +1312,21 @@ impl Plugin {
             r.1 += n;
             n as i64
         }
+        // Honeydew (vendored change, upstream's 9d5664e): a Lemon plugin's state is nih-plug's JSON after an 8-byte
+        // length (`os_hostlink::state`), and nih-plug believes that length: it reserves it before reading. So the host
+        // writes the length, from the bytes it has, whatever a file gave: a wrong one fails the JSON instead of asking
+        // for exabytes.
+        let framed;
+        let data = if self.linked {
+            let json = match data.split_first_chunk::<8>() {
+                Some((len, json)) if u64::from_le_bytes(*len) == json.len() as u64 => json,
+                _ => data,
+            };
+            framed = [&(json.len() as u64).to_le_bytes()[..], json].concat();
+            &framed[..]
+        } else {
+            data
+        };
         let mut r = Reader(data, 0);
         let stream = clap_istream { ctx: &mut r as *mut Reader as *mut c_void, read: Some(read) };
         unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) }

@@ -186,7 +186,8 @@ pub struct SuperSaw {
     /// The velocity of each held key.
     held: [Option<f32>; 128],
     held_count: usize,
-    /// The previously played note: the glide source and the Flip reference.
+    /// The previously played note: the glide source and the Flip reference. Honeydew change (#201): a slide moves it
+    /// to the highest held key plus the slide pitch, so the next note glides on from where the slide left it.
     last_note: Option<f32>,
     /// Frames into the current control tick.
     tick_pos: usize,
@@ -565,7 +566,6 @@ impl Instrument for SuperSaw {
         self.held = [None; 128];
         self.held_count = 0;
         self.arp = Arp::default();
-        self.last_note = None;
         self.release_all();
     }
 

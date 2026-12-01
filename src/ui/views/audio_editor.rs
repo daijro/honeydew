@@ -6,13 +6,17 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, UiBuilder};
+use eframe::egui::{self, Id, Pos2, UiBuilder};
+use honeydew_audio::analysis::key;
 
 use super::{AppCtx, Nav, held_clip};
 use crate::sample_cache;
 use crate::song::{LaneKind, Song};
 use crate::ui::audio_editor::{self, Action, At, AudioEditor, Transport};
+use crate::ui::clips::{key_items, range_key};
+use crate::ui::popup;
 use crate::ui::preview::ClipKey;
+use crate::ui::region::RegionOp;
 
 /// What the audio editor keeps between frames.
 #[derive(Default)]
@@ -27,6 +31,8 @@ pub struct State {
     pub(crate) request: Option<(At, Action)>,
     /// The name the `New sample name` dialog's `SAVE` gave, for the app.
     pub(crate) named: Option<String>,
+    /// A Honeydew addition (#162, #206): the key the region menu's `Detect key` found for the range, shown here until closed.
+    pub(crate) key: Option<(Pos2, Option<key::Estimate>)>,
 }
 
 impl State {
@@ -70,6 +76,20 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
             Action::SetPlayhead(tick) => app.set_playhead(tick),
             Action::Play => app.play(),
             Action::Seek(tick) => app.seek = Some(tick),
+            Action::Copied => app.files.flash(crate::ui::clips::COPIED),
+            // It edits nothing: its page shows where it was picked.
+            Action::Region {
+                op: RegionOp::DetectKey,
+                range,
+                ..
+            } => {
+                let at = (ui.ctx().pointer_latest_pos()).unwrap_or(app.regions.editor.center());
+                let clip = key.clip(app.song);
+                let tempo = app.song.tempo_bpm;
+                let found = clip
+                    .and_then(|c| range_key(&mut app.audio.samples, app.files, c, tempo, range));
+                state.key = Some((at, found));
+            }
             // Its envelope part waits for its audio part: the app makes both, after the save.
             Action::Region { .. } => state.request = Some((at, action)),
             action => {
@@ -77,6 +97,23 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
                     app.song_edited(true);
                 }
             }
+        }
+    }
+    if let Some((at, found)) = state.key {
+        let items = key_items::<()>("Selection", found);
+        let ctx = ui.ctx();
+        if popup::show(
+            ctx,
+            Id::new("audio_key"),
+            at,
+            app.regions.screen,
+            &items,
+            &app.cx,
+        )
+        .close
+        {
+            state.key = None;
+            ctx.request_repaint();
         }
     }
     None

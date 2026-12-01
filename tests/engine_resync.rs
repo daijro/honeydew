@@ -147,13 +147,24 @@ fn a_seek_releases_a_held_key_no_note_covers() {
 }
 
 /// A key a note covers at the new beat that is not sounding stays silent: no note starts mid-span, from its start, at
-/// the seek or with the remaining length; the next note starts when the playhead crosses its start.
+/// the seek or with the remaining length; the next note starts when the playhead crosses its start. With chase notes
+/// on (PR #199, a Honeydew deviation, off by default) the seek starts it, and its own end releases it.
 #[test]
 fn a_seek_into_a_note_that_is_not_sounding_starts_nothing() {
     let song = synth(&[note(2.0, 4.0, 57), note(7.0, 1.0, 57)]);
     let output = sought(&song, 0.5, 3.0, 4.5);
     assert_eq!(energy(&output[..4 * BEAT]), 0.0);
     assert!(energy(&output[4 * BEAT..]) > 0.01, "the next note plays");
+
+    let mut engine = engine(&song);
+    engine.set_truncated_notes(true);
+    engine.play();
+    render(&mut engine, 0.5);
+    engine.seek(3 * TICK);
+    let output = render(&mut engine, 4.5);
+    assert!(energy(&output[..BEAT]) > 0.01, "chased");
+    // Released at beat 6 (AMP Rel 0.07: within 0.14 s, 6720 frames).
+    assert_eq!(energy(&output[3 * BEAT + 8000..4 * BEAT]), 0.0);
 }
 
 /// Play start: all notes off, then a re-sync at the start beat. A note spanning it does not sound, whether the

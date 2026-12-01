@@ -48,7 +48,9 @@
 //!
 //! `Sound credits` is a full-width light button: the main menu opens the credits screen ([`SettingsTab::take_credits`],
 //! `views/credits.rs`). On the desktop `Install sound library…`, one too, asks the app to install a sound library
-//! ([`SettingsTab::take_install_sounds`], `content::install`).
+//! ([`SettingsTab::take_install_sounds`], `content::install`). On Android `Sound library` follows it (#190), with
+//! `Download`, or `Remove` while the library is installed, which the app asks about first
+//! ([`SettingsTab::take_sound_library_tap`]).
 //!
 //! The list ends with `User folder:` and a row with the user folder's path (the folder of the Original Content folder,
 //! [`crate::ui::main_menu::user_dir`], shortened in the middle like a label) and an `Open user folder` light button,
@@ -204,6 +206,9 @@ enum Kind {
     LibraryFolders,
     /// `Remove a library folder`: a full-width light button, enabled while there are some, opening their list.
     RemoveLibraryFolder,
+    /// A Honeydew change (#190): `Sound library` and `Download`, or `Remove` while it is installed ([`SettingsTab::sound_library`],
+    /// [`SettingsTab::take_sound_library_tap`]).
+    SoundLibrary,
 }
 
 /// What the plugin rows asked the app for ([`SettingsTab::take_plugin_action`]).
@@ -254,6 +259,8 @@ enum Choice {
 /// `Screen orientation:`, after `Animation:` where the app can lock the screen's orientation
 /// ([`SettingsTab::orientation`]).
 const ORIENTATION_ROW: Row = row("Screen orientation:", Kind::Dropdown(Choice::Orientation));
+/// `Sound library`, after `Sound credits` where the app asks before it downloads the library (Android).
+const SOUND_LIBRARY_ROW: Row = row("Sound library", Kind::SoundLibrary);
 
 struct Row {
     label: &'static str,
@@ -281,10 +288,6 @@ const ROWS: [Row; 57] = {
         row("Scan Bluetooth MIDI Devices", Scan),
         row("Audio:", Header),
         row("Multi core processing", Toggle(|s| &mut s.multi_core)),
-        row(
-            "Play truncated notes",
-            Toggle(|s| &mut s.play_truncated_notes),
-        ),
         row("Audio buffer size", BufferSize),
         row(
             "Enable background audio (iOS Only)",
@@ -296,6 +299,11 @@ const ROWS: [Row; 57] = {
         ),
         row("Sound mode:", Dropdown(Choice::SoundMode)),
         row("Sample memory limit:", Dropdown(Choice::SampleMemory)),
+        // Chase notes (PR #199): a Honeydew row, off by default.
+        row(
+            "Play notes that started earlier",
+            Toggle(|s| &mut s.play_truncated_notes),
+        ),
         row("Recording:", Header),
         row("Audio input:", AudioInput),
         row("Input gain", InputGain),
@@ -464,6 +472,10 @@ pub struct SettingsTab {
     pub library: Option<bool>,
     /// `Library folders`' button was tapped, until [`Self::take_library_tap`].
     library_tap: bool,
+    /// The `Sound library` row shows (Android), and whether the library is installed. The caller keeps it current.
+    pub sound_library: Option<bool>,
+    /// `Sound library`'s button was tapped, until [`Self::take_sound_library_tap`].
+    sound_library_tap: bool,
 }
 
 impl SettingsTab {
@@ -525,6 +537,11 @@ impl SettingsTab {
         self.plugin_action.take()
     }
 
+    /// Whether `Sound library`'s `Download` or `Remove` was tapped since the last call, once a tap: the app asks first.
+    pub fn take_sound_library_tap(&mut self) -> bool {
+        std::mem::take(&mut self.sound_library_tap)
+    }
+
     /// Whether `Library folders`' button was tapped since the last call, once a tap: the app asks for the access, or
     /// picks a folder to add once it has it.
     pub fn take_library_tap(&mut self) -> bool {
@@ -548,10 +565,11 @@ impl SettingsTab {
                         Kind::Dropdown(Choice::SampleMemory) | Kind::AudioInput | Kind::InputGain
                     ))
                     && (cfg!(desktop)
-                        || (!matches!(
-                            r.kind,
-                            Kind::Dropdown(Choice::SoundMode) | Kind::InstallSounds
-                        ) && !matches!(
+                        || (!matches!(r.kind, Kind::InstallSounds)
+                            // Android's Sound mode is its output's performance mode (0.5.6).
+                            && (cfg!(target_os = "android")
+                                || !matches!(r.kind, Kind::Dropdown(Choice::SoundMode)))
+                            && !matches!(
                             r.label,
                             "MCP:"
                                 | "Enable MCP control"
@@ -576,6 +594,10 @@ impl SettingsTab {
         if self.library.is_some() {
             let at = (rows.iter().position(|r| r.label == "Advanced:")).unwrap_or(rows.len());
             rows.splice(at..at, &LIBRARY_ROWS);
+        }
+        if self.sound_library.is_some() {
+            let at = rows.iter().position(|r| r.label == "Sound credits");
+            rows.insert(at.map_or(rows.len(), |i| i + 1), &SOUND_LIBRARY_ROW);
         }
         rows
     }
@@ -846,7 +868,9 @@ impl SettingsTab {
                 if matches!(choice, Choice::SoundMode) {
                     #[cfg(desktop)]
                     let sound_mode_tip = "STANDARD: general-purpose mode with broad device compatibility.\nMULTITRACK: experimental; FL-style per-input multitrack routing is not implemented yet. The buffer slider works in either mode.";
-                    #[cfg(not(desktop))]
+                    #[cfg(target_os = "android")]
+                    let sound_mode_tip = "STABLE: smooth playback with less CPU, at a higher latency. Screen recorders capture its sound.\nLOW LATENCY: the shortest delay for playing live and recording, with more CPU and a higher risk of crackles. Some phones keep its sound from screen recorders.";
+                    #[cfg(not(any(desktop, target_os = "android")))]
                     let sound_mode_tip = "ULTRASAFE: largest buffer; maximum stability and compatibility, highest latency.\nSAFE: moderately large buffer; fewer glitches with more latency.\nFAST: small buffer; lower latency but more CPU/dropout risk.\nNATIVE: device/OS default audio behavior.";
                     crate::ui::tooltip::tip(ui, button_rect, sound_mode_tip, None);
                 }
@@ -1094,6 +1118,14 @@ impl SettingsTab {
             Kind::ThemeCreator => {
                 label(ui, before(button_rect), FontSize::Pt10);
                 self.creator |= light_button(ui, button_rect, "Edit", true);
+            }
+            Kind::SoundLibrary => {
+                label(ui, before(button_rect), FontSize::Pt10);
+                let button = match self.sound_library == Some(true) {
+                    true => "Remove",
+                    false => "Download",
+                };
+                self.sound_library_tap |= light_button(ui, button_rect, button, true);
             }
             Kind::PluginFolders => {
                 let folders = match s.plugin_folders.len() {
@@ -1521,6 +1553,7 @@ mod tests {
                 "Enable background audio (iOS Only)",
                 "Sound mode:",
                 "Sample memory limit:",
+                "Play notes that started earlier",
                 "Recording:",
                 "Audio input:",
                 "Input gain",
@@ -1593,7 +1626,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(toggles.len(), if cfg!(target_os = "ios") { 16 } else { 15 });
+        assert_eq!(toggles.len(), if cfg!(target_os = "ios") { 17 } else { 16 });
         for (label, field) in &toggles {
             let mut s = Settings::default();
             *field(&mut s) = !*field(&mut s);
@@ -1615,8 +1648,12 @@ mod tests {
             assert_eq!(labels(Choice::SoundMode), ["STANDARD", "MULTITRACK"]);
             assert_eq!(values(Choice::SoundMode), [0, 1]);
         }
-        #[cfg(not(desktop))]
-        #[cfg(not(desktop))]
+        #[cfg(target_os = "android")]
+        {
+            assert_eq!(labels(Choice::SoundMode), ["STABLE", "LOW LATENCY"]);
+            assert_eq!(values(Choice::SoundMode), [0, 1]);
+        }
+        #[cfg(not(any(desktop, target_os = "android")))]
         {
             assert_eq!(labels(Choice::SoundMode), ["NATIVE"]);
             assert_eq!(values(Choice::SoundMode), [3]);
@@ -1665,7 +1702,9 @@ mod tests {
             assert_eq!(Choice::SoundMode.label(&s), label);
             assert_eq!(SOUND_MODES, [(0, "STANDARD"), (1, "MULTITRACK")]);
         }
-        #[cfg(not(desktop))]
+        #[cfg(target_os = "android")]
+        assert_eq!(SOUND_MODES, [(0, "STABLE"), (1, "LOW LATENCY")]);
+        #[cfg(not(any(desktop, target_os = "android")))]
         assert_eq!(SOUND_MODES, [(3, "NATIVE")]);
     }
 
@@ -2137,7 +2176,7 @@ mod tests {
             let (u, t) = (m.u(1.0), m.t());
             let column_right = rig.width - 2.0 * u;
             let fills = fills(&rig);
-            assert_eq!(toggles().count(), 20);
+            assert_eq!(toggles().count(), 21);
             for r in toggles() {
                 let at = format!("ppp {ppp} scale {scale}: `{}`", r.label);
                 let control = rig.rect_of(row_id(index(r.label)));

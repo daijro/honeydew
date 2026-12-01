@@ -61,6 +61,8 @@ struct Rig {
     block: usize,
     frame: usize,
     phase: f32,
+    /// The tone's level: 0 renders silence.
+    level: f32,
     /// Every output sample's bits, folded.
     checksum: u64,
 }
@@ -74,6 +76,7 @@ impl Rig {
             block: 0,
             frame: 0,
             phase: 0.0,
+            level: 1.0,
             checksum: 0,
         }
     }
@@ -93,7 +96,7 @@ impl Rig {
                 let t = (self.frame + i) as f32 / SAMPLE_RATE;
                 let octave = 1.0 - (2.0 * (0.5 * t).fract() - 1.0).abs();
                 self.phase = (self.phase + 220.0 * octave.exp2() / SAMPLE_RATE).fract();
-                *l = 0.5 * (std::f32::consts::TAU * self.phase).sin();
+                *l = self.level * 0.5 * (std::f32::consts::TAU * self.phase).sin();
                 *r = -*l;
             }
             let context = ProcessContext {
@@ -206,6 +209,41 @@ fn effects_never_allocate_on_the_audio_thread() {
             let job = scope.spawn(move || counted(id, sweep_the_rest));
             jobs.push((format!("{id} {} common and inputs", info.name), job));
         }
+        jobs.into_iter()
+            .filter_map(|(what, job)| {
+                let calls = job.join().unwrap();
+                (calls != 0).then(|| format!("{what}: {calls}"))
+            })
+            .collect()
+    });
+    assert!(
+        failures.is_empty(),
+        "allocator calls on the audio thread: {failures:?}"
+    );
+}
+
+#[test]
+fn effects_sleep_through_silence_and_wake_without_allocating() {
+    // PR #189: unwatched, an effect sleeps once its input and output have been silent for 4 s (Tape Stop and Half Time
+    // for their ring, up to 21.8 s), and the next sound wakes it.
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..=u16::MAX)
+            .filter_map(|id| effect_info(id).map(|info| (id, info.name)))
+            .map(|(id, name)| {
+                let job = scope.spawn(move || {
+                    let mut rig = Rig::new(id);
+                    rig.effect.watch(0.0);
+                    allocator_calls(|| {
+                        rig.render(120.0, 0.05);
+                        rig.level = 0.0;
+                        rig.render(120.0, 23.0);
+                        rig.level = 1.0;
+                        rig.render(120.0, 0.05);
+                    })
+                });
+                (format!("{id} {name}"), job)
+            })
+            .collect();
         jobs.into_iter()
             .filter_map(|(what, job)| {
                 let calls = job.join().unwrap();

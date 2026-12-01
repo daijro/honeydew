@@ -91,6 +91,7 @@ pub trait AudioRenderer: Send + 'static {
     fn render(&mut self, output: &mut [f32], channels: usize);
     /// Enables independent-channel processing if this renderer supports it.
     fn set_multi_core(&mut self, _on: bool) {}
+    /// Chase notes: a re-sync starts the notes that cover the playhead (off until set).
     fn set_truncated_notes(&mut self, _on: bool) {}
     fn set_param(&mut self, channel: usize, instance_id: i32, index: i32, value: f32);
     fn play(&mut self);
@@ -250,11 +251,12 @@ enum CallbackCommand<R> {
 }
 
 /// The visual frames each meter keeps (and the transport, [`OutputSnapshot::heard_tick`]): 680 ms at 48 kHz, for the
-/// output's latency (a Bluetooth headset's 200 ms or more, #92) and a callback beside it. A callback shorter than a
-/// sub-block is one, so at 128 frames they keep 171 ms.
+/// output's latency (a Bluetooth headset's 200 ms or more, #92) and a callback beside it. Callbacks shorter than a
+/// sub-block share one, as many as fit in it ([`CallbackState::render`]), so they keep 680 ms at 64, 128 or 256 frames
+/// too, and at least 340 ms at any size.
 const SLOTS: usize = 64;
 
-/// The most latency the output clock takes, in the callback's sub-blocks (#145): the rest of the ring holds the
+/// The most latency the output clock takes, in the callback's visual frames (#145): the rest of the ring holds the
 /// callback being heard and the next few.
 const LATENCY_SLOTS: usize = SLOTS * 3 / 4;
 
@@ -478,10 +480,18 @@ impl MeterBank {
         self.4.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The audio thread's write of a sub-block's visuals, ending at stream frame `end`, into `slot`.
-    fn publish<R: AudioRenderer>(&self, renderer: &R, slot: usize, end: u64) {
+    /// The audio thread's write of a sub-block's visuals, ending at stream frame `end` (0: not ended, so not shown),
+    /// into `slot`, `adding` to those of the sub-blocks it holds already (callbacks sharing it): its peaks the loudest.
+    fn publish<R: AudioRenderer>(&self, renderer: &R, slot: usize, end: u64, adding: bool) {
         for (index, cell) in self.0.iter().enumerate() {
-            cell.frames[slot].write(end, 0, renderer.meter(index), renderer.analysis(index));
+            let visual = &cell.frames[slot];
+            let meter = renderer.meter(index);
+            let meter = if adding {
+                louder(visual.meter(), meter)
+            } else {
+                meter
+            };
+            visual.write(end, 0, meter, renderer.analysis(index));
         }
     }
 
@@ -824,6 +834,8 @@ impl<R: AudioRenderer> AudioOutput<R> {
             taken: 0,
             frames: 0,
             visuals: 0,
+            filled: 0,
+            step: SUB_BLOCK,
             clock: None,
             load: 0.0,
         };
@@ -1085,6 +1097,23 @@ fn output_config(
     config
 }
 
+/// Honeydew change (0.5.6): Android's streams open from now on in AAudio's low-latency performance mode (Sound
+/// mode `LOW LATENCY`, 0.5.4's output) or its normal one (`STABLE`, the default, 0.5.3's: less CPU, and screen recorders
+/// capture it). A run-time choice of the vendored cpal's (`vendor/cpal`). Nothing elsewhere.
+pub fn set_low_latency(on: bool) {
+    #[cfg(target_os = "android")]
+    cpal::platform::set_low_latency(on);
+    let _ = on;
+}
+
+/// The mode [`set_low_latency`] chose, which an input opened by other means follows too (`false` off Android).
+pub fn low_latency() -> bool {
+    #[cfg(target_os = "android")]
+    return cpal::platform::low_latency();
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
 /// Whether a stream's error stops it. Since cpal 0.18 an xrun, a refused low-latency mode or real-time priority, and a
 /// default device's stream following a new default come as errors too, and the stream plays on. On iOS so does a route
 /// change cpal calls invalidating: the session's own category changes (the input's open and close) make them, and the
@@ -1109,8 +1138,12 @@ struct CallbackState<R: AudioRenderer> {
     taken: u64,
     /// The stream frames rendered so far, which stamp each sub-block's visuals with where it ends.
     frames: u64,
-    /// The sub-blocks published so far: the next one's visuals go to slot `visuals % SLOTS`.
+    /// The visual frames ended so far: the next one's visuals go to slot `visuals % SLOTS`.
     visuals: usize,
+    /// The frames the visual frame being filled holds, and the frames each render of the callback under way takes, up
+    /// to a sub-block (a sub-block outside a callback): the frame takes renders while one more fits in a sub-block.
+    filled: u64,
+    step: usize,
     /// The output clock's origin ([`Shared::origin`]) and the callback that last set it, ns on [`clock`].
     clock: Option<(i64, i64)>,
     /// The load the snapshot reads, averaged (none on the web, which has no clock here).
@@ -1164,10 +1197,12 @@ impl<R: AudioRenderer> CallbackState<R> {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         let start = Instant::now();
-        // #145: a latency longer than [`LATENCY_SLOTS`] sub-blocks of this callback's (an outlier Android's AAudio
-        // reported) would put the visuals' read point behind every frame the ring keeps, and the clock only moves
-        // later: it counts as none.
-        let most = LATENCY_SLOTS * frames / frames.div_ceil(SUB_BLOCK).max(1);
+        // #145: a latency longer than [`LATENCY_SLOTS`] of this callback's visual frames (its sub-blocks, or as many
+        // callbacks as fit in one, [`Self::render`]; an outlier Android's AAudio reported) would put the visuals' read
+        // point behind every frame the ring keeps, and the clock only moves later: it counts as none.
+        self.step = frames.min(SUB_BLOCK);
+        let shared = (SUB_BLOCK / frames.max(1)).max(1);
+        let most = LATENCY_SLOTS * shared * frames / frames.div_ceil(SUB_BLOCK).max(1);
         let most = most as f64 * 1e9 / f64::from(sample_rate);
         let heard = |(now, latency): (i64, std::time::Duration)| {
             let latency = latency.as_nanos() as f64;
@@ -1223,11 +1258,20 @@ impl<R: AudioRenderer> CallbackState<R> {
         let frames = output.len() / channels.max(1);
         if frames > 0 {
             self.frames += frames as u64;
+            // Short callbacks share a visual frame while one more fits in a sub-block, so that the ring keeps time for
+            // a Bluetooth latency at small buffers too (#145). Until it ends it shows no end.
+            let adding = self.filled > 0;
+            self.filled += frames as u64;
+            let ends = self.filled + self.step as u64 > SUB_BLOCK as u64;
+            let end = if ends { self.frames } else { 0 };
             let (slot, tick) = (self.visuals % SLOTS, self.renderer.transport_tick());
-            (self.meters).publish(&*self.renderer, slot, self.frames);
+            (self.meters).publish(&*self.renderer, slot, end, adding);
             let rest = MeterSnapshot::default();
-            self.shared.ticks[slot].write(self.frames, tick, rest, &[]);
-            self.visuals = self.visuals.wrapping_add(1);
+            self.shared.ticks[slot].write(end, tick, rest, &[]);
+            if ends {
+                self.visuals = self.visuals.wrapping_add(1);
+                self.filled = 0;
+            }
         }
         self.meters.publish_sounding(&*self.renderer);
     }
@@ -1599,9 +1643,10 @@ mod tests {
         }
     }
 
-    /// #145: at a small buffer the ring keeps little time (64 callbacks of 128 frames, 171 ms). A latency the host
-    /// reports beyond that (an outlier) would put the meters' read point behind every kept frame for good, so the clock
-    /// refuses it; a sound latency still holds the meters back.
+    /// #145: at a small buffer callbacks share the ring's visual frames, four of 128 frames a sub-block, so it keeps
+    /// 680 ms there too. A Bluetooth output's latency (250 ms) holds the meters back by it, and a latency the host
+    /// reports beyond what the ring keeps (an outlier) would put the meters' read point behind every kept frame for
+    /// good, so the clock refuses it.
     #[test]
     fn a_latency_outlier_never_empties_the_meters_at_a_small_buffer() {
         let (mut output, mut state) = output();
@@ -1614,13 +1659,14 @@ mod tests {
             if k == 300 {
                 state.renderer.gain = 0.5;
             }
-            let ms = if k == 100 { 500 } else { 5 };
+            let ms = if k == 100 { 900 } else { 250 };
             state.run_late(&mut buffer, Some(ns(k * block)), ms);
             shown = output.snapshot_at(Some(ns(k * block))).module_meters[0]
                 .value
                 .peak_left;
-            if k == 300 {
-                assert_eq!(shown, 0.0, "the new level shows 5 ms later");
+            // 240 ms on.
+            if k == 390 {
+                assert_eq!(shown, 0.0, "the new level shows 250 ms later");
             }
         }
         assert!(shown > 0.4, "the meter shows {shown}");
@@ -2049,6 +2095,8 @@ mod tests {
             taken: 0,
             frames: 0,
             visuals: 0,
+            filled: 0,
+            step: SUB_BLOCK,
             clock: None,
             load: 0.0,
         };

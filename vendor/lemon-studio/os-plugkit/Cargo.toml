@@ -10,6 +10,9 @@ publish = false
 doctest = false
 
 [features]
+default = ["gui"]
+# The editors' native windows, popups and type-in boxes (`win`, `x11`, `mac`), upstream's: Honeydew builds them.
+gui = []
 # Honeydew (vendored addition): the editors draw into Honeydew's own window (`src/embed.rs`) on every platform, and
 # Honeydew takes their host link's `Automate` (`embed::take_automate`).
 embed = ["os-hostlink/embed"]

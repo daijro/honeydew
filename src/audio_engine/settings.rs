@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use honeydew_audio::AudioEffect;
+use honeydew_audio::analysis::WATCH;
 use honeydew_audio::analysis::analyzer::Setting;
 use honeydew_audio::gmsynth;
 
@@ -82,7 +83,12 @@ pub(super) fn saved(song: &Song) -> Vec<(usize, i32, u32, f32)> {
 /// - Analyzer (26): `Channel` (#14), `Reactivity` (#15) and `DC Block` (#16, On is item 0) by item, `Input Gain` (#17)
 ///   as ×10^(2v − 1), LOUDNESS `Mode` (#8) by item, which resets the meter when it changes. Its other settings are the
 ///   panel's alone.
+/// - Any effect: [`WATCH`], a panel shows it for `value` more seconds (`AudioEffect::watch`).
 pub(super) fn apply(effect: &mut AudioEffect, key: u32, value: f32) {
+    if key == WATCH {
+        effect.watch(value);
+        return;
+    }
     match effect.type_id() {
         25 => {
             let note = PITCHER[..12].iter().position(|field| field.n == key);
@@ -206,6 +212,8 @@ mod tests {
         seconds: usize,
         signal: impl Fn(usize) -> (f32, f32),
     ) -> honeydew_audio::analysis::AnalyzerView {
+        // A panel shows it: an engine's analyses rest unwatched.
+        engine.set_setting(1, SLOT, honeydew_audio::analysis::WATCH, 1.0);
         let effect = engine.audio.effect_mut(1, SLOT).unwrap();
         let (mut left, mut right): (Vec<f32>, Vec<f32>) =
             (0..seconds * RATE as usize).map(signal).unzip();

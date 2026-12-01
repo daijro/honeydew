@@ -149,6 +149,12 @@ pub struct MeterSnapshot {
 }
 
 impl MeterSnapshot {
+    /// Some value is above −120 dBFS: the meter still shows something (PR #189: a tail decaying under that no longer
+    /// keeps the UI repainting at rest).
+    pub fn lit(&self) -> bool {
+        self.peak_left.max(self.peak_right).max(self.input_peak) > 1e-6
+    }
+
     /// Folds `other` in: the larger of each value, so two stretches read as one.
     pub fn hold(&mut self, other: MeterSnapshot) {
         self.peak_left = self.peak_left.max(other.peak_left);
@@ -299,6 +305,19 @@ pub struct AudioEffect {
     meter: MeterSnapshot,
     probe: analysis::Probe,
     external: Option<External>,
+    /// Frames in a row its input (and key) and output have been silent: past [`Self::sleeps_after`], unwatched, it
+    /// sleeps through silent blocks (PR #189).
+    silent: usize,
+    /// Frames a panel still shows it for ([`Self::watch`]).
+    watch: usize,
+}
+
+/// Silence for an effect's sleep: no sample above this (−140 dBFS).
+const IDLE_SILENCE: f32 = 1e-7;
+const IDLE_SECONDS: f32 = 4.0;
+
+fn block_silent(buf: &[f32]) -> bool {
+    buf.iter().all(|&s| s.abs() <= IDLE_SILENCE)
 }
 
 impl AudioEffect {
@@ -546,6 +565,8 @@ impl AudioEffect {
             meter: MeterSnapshot::default(),
             probe: analysis::Probe::new(id, sample_rate),
             external: None,
+            silent: 0,
+            watch: usize::MAX,
         };
         effect.refresh_coefficients();
         effect.reset();
@@ -580,6 +601,8 @@ impl AudioEffect {
                 dry_left: vec![0.0; max_block.max(1)],
                 dry_right: vec![0.0; max_block.max(1)],
             }),
+            silent: 0,
+            watch: usize::MAX,
         })
     }
 
@@ -664,6 +687,10 @@ impl AudioEffect {
             .params
             .get_mut(index)
             .ok_or(EffectError::InvalidParameter(index))?;
+        // An edit wakes it: its smoothing settles in the silence it then runs, as if it had never slept.
+        if *parameter != value {
+            self.silent = 0;
+        }
         *parameter = value;
         if let Some(external) = &mut self.external {
             if index > 0 {
@@ -683,7 +710,13 @@ impl AudioEffect {
     }
 
     pub fn set_common_parameter(&mut self, index: u16, value: f32) -> Result<(), EffectError> {
-        self.common.set_parameter(index, value)
+        let targets = |c: &CommonModule| (c.target_gain, c.mix, c.wet_pan);
+        let before = targets(&self.common);
+        self.common.set_parameter(index, value)?;
+        if targets(&self.common) != before {
+            self.silent = 0;
+        }
+        Ok(())
     }
 
     pub fn set_comb_note(&mut self, note: Option<u8>) -> Result<(), EffectError> {
@@ -770,7 +803,15 @@ impl AudioEffect {
         self.probe.slab()
     }
 
+    /// A panel shows the effect for the next `seconds` of audio (its host renews that while it shows; 0: none does).
+    /// Watched, its analysis is fed and it never sleeps; unwatched, only the Analyzer's loudness runs on (#183, #184). A
+    /// new effect is watched until its host says otherwise.
+    pub fn watch(&mut self, seconds: f32) {
+        self.watch = (seconds.max(0.0) * self.sample_rate) as usize;
+    }
+
     pub fn reset(&mut self) {
+        self.silent = 0;
         if let Some(external) = &mut self.external {
             external.effect.reset();
         }
@@ -822,6 +863,20 @@ impl AudioEffect {
             self.meter = external.process(&mut self.common, runs, left, right, key, context);
             return Ok(());
         }
+        let quiet = block_silent(left)
+            && block_silent(right)
+            && key.is_none_or(|(kl, kr)| block_silent(kl) && block_silent(kr));
+        let watched = self.watch > 0;
+        self.watch = self.watch.saturating_sub(frames);
+        self.probe.watched = watched;
+        // Asleep, a silent block passes as it came. Tape Stop still takes the tempo, as when bypassed (below).
+        if quiet && !watched && self.silent >= self.sleeps_after() {
+            if let Processor::TapeStop(state) = &mut self.processor {
+                state.prepare_block(context.tempo_bpm);
+            }
+            self.meter = MeterSnapshot::default();
+            return Ok(());
+        }
         // A bypassed processor stands still: MultiFX's free LFO, too, advanced by each prepared block. Tape Stop still
         // takes the tempo, which a synced stop pressed as it comes back times its ramp by.
         if runs {
@@ -848,8 +903,26 @@ impl AudioEffect {
         if runs {
             peak.gain_reduction_db = self.processor.gain_reduction_db();
         }
+        let silent = quiet && peak.peak_left <= IDLE_SILENCE && peak.peak_right <= IDLE_SILENCE;
+        self.silent = if silent {
+            self.silent.saturating_add(frames)
+        } else {
+            0
+        };
         self.meter = peak;
         Ok(())
+    }
+
+    /// The silent frames after which it sleeps: 4 s, or Tape Stop's and Half Time's ring, which they may play from long
+    /// after it went in. A Modulator never sleeps: its signal moves its target whatever the audio.
+    fn sleeps_after(&self) -> usize {
+        let ring = match &self.processor {
+            Processor::Modulator(_) => return usize::MAX,
+            Processor::TapeStop(state) => state.ring_len(),
+            Processor::HalfTime(state) => state.ring_len(),
+            _ => 0,
+        };
+        ((IDLE_SECONDS * self.sample_rate) as usize).max(ring)
     }
 
     fn refresh_coefficients(&mut self) {

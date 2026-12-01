@@ -249,6 +249,47 @@ fn a_drag_on_a_deleted_channels_rack_moves_nothing_on_the_channel_in_its_place()
 }
 
 #[test]
+fn a_tap_on_a_sends_name_shows_the_rack_of_the_channel_it_sends_to() {
+    // A Honeydew change (#183, #184): a send row's target name makes that channel current, so the open rack shows it.
+    let mut rig = Rig::with_synth();
+    for _ in 0..2 {
+        rig.app.add_bare_channel(ChannelKind::EffectTrack, 0);
+    }
+    let to = rig.app.song.channels[3].id;
+    let send = crate::song::SendState {
+        target_channel_id: to,
+        ..Default::default()
+    };
+    rig.app.song.channels[2].file.sends.push(send);
+    rig.app.song_edited(SongEdit::Final, 0);
+    rig.open_rack(2);
+    rig.slide_rack();
+    // Where the rack (its left edge at 530) painted `name`.
+    let name_at = |rig: &Rig, name: &str| {
+        (rig.out.shapes.iter())
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name && t.pos.x > 530.0 => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name:?} not in the rack"))
+    };
+    let name = rig.app.song.channels[3].name.clone();
+    rig.app.files.saved();
+    rig.click(name_at(&rig, &name));
+    assert_eq!(rig.app.selected_channel, 3);
+    assert_eq!(rig.overlays(), [Overlay::Rack(3)]);
+    assert!(!rig.app.files.modified());
+    // And its send to the master: the master's rack.
+    rig.frame(vec![]);
+    rig.frame(vec![]);
+    rig.click(name_at(&rig, "MASTER"));
+    assert_eq!(rig.app.selected_channel, 0);
+    assert_eq!(rig.overlays(), [Overlay::Rack(0)]);
+}
+
+#[test]
 fn a_keyboard_switch_mid_drag_still_rebuilds_a_note_effects_edit() {
     // A Randomizer (a note effect) on synth 2, under its minimized MiniSynth.
     let mut rig = rig();

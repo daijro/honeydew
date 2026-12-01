@@ -2,9 +2,9 @@
 //! and the audio clip editor's sample row icon button.
 //!
 //! - The side browser panel of [`PresetPicker`], titled [`TITLE`]. Its root lists `My Files`, the user folder, which
-//!   holds `My Samples` and `My Recordings`; each lists its folders, then its audio files by name
-//!   ([`ProjectFiles::sample_library`]). None are shipped; with imported content in the content folder the root then
-//!   lists its `Drum Samples` categories, read-only.
+//!   holds `My Samples`, `My Recordings` and its other folders (#191); each lists its folders, then its audio files by
+//!   name ([`ProjectFiles::sample_library`]). None are shipped; with imported content in the content folder the root
+//!   then lists its `Drum Samples` categories, read-only.
 //! - `Load Sample`: the row's slot takes the file as its sample, its path (`PTH1`, a user-root or, for original
 //!   content, an app-root shorthand), its folder and its sample name; a custom pad name stays.
 //! - `+`: a new slot on the next free pad, with the default slot params and no custom pad name, takes the file. Its
@@ -1224,7 +1224,11 @@ mod tests {
         fake_tree(&tmp.0.join(CONTENT_FOLDER));
         assert_eq!(names(&files, &[]), [MY_FILES, "Kick", "Snare"]);
         assert_eq!(names(&files, &["Kick"]), ["Gen Kick"]);
-        assert_eq!(names(&files, &[MY_FILES]), ["My Recordings", "My Samples"]);
+        // My Files lists every folder of the user folder (#191), the content folder too, as the Instruments picker's.
+        assert_eq!(
+            names(&files, &[MY_FILES]),
+            ["My Recordings", "My Samples", CONTENT_FOLDER]
+        );
         let mut picked = picker(&files);
         picked.names_in(&*files.sample_library(), &["Snare"]);
         let path = picked.path_of("Gen Snare").unwrap();

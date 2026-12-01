@@ -81,7 +81,15 @@ impl Articulator {
             c.prepare();
             c
         };
-        Articulator { maps: std::array::from_fn(|_| map()), ..Articulator::default() }
+        let mut art = Articulator { maps: std::array::from_fn(|_| map()), ..Articulator::default() };
+        // Honeydew (vendored change, #180): a product articulator's envelope is flat at 1 and its amount 1, so that
+        // switching it on takes no part until it is shaped (both were 0, which left an operator's volume silent).
+        if level == 1.0 {
+            art.env_amount = 1.0;
+            art.env.points[0].level = 1.0;
+            art.env.prepare();
+        }
+        art
     }
 }
 

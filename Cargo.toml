@@ -1,6 +1,6 @@
 [package]
 name = "honeydew"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -143,6 +143,9 @@ webbrowser = { version = "1.2.4", features = ["hardened"] }
 # winit's Android backend with a mouse's wheel, hover and buttons (issue #15), vendored (`vendor/winit/README.md`).
 [patch.crates-io]
 winit = { path = "vendor/winit" }
+# cpal 0.18.2 with Android's AAudio performance mode chosen at run time, for Sound mode Stable / Low latency
+# (`vendor/cpal/README.md`).
+cpal = { path = "vendor/cpal" }
 
 # Built for speed; the web build adds `[profile.web]` below, and wasm-opt -O3 (tools/web-dist.sh).
 # Not `panic = "abort"`: wasm32 aborts already, and on native it would turn off `sample.rs::guarded`, which turns a
@@ -181,4 +184,8 @@ opt-level = 3
 
 # The Vorbis encoder at opt-level 0 runs at about 3x real time; dev builds and tests optimise it too.
 [profile.dev.package.zvidlib-vorbis-encoder]
+opt-level = 3
+
+# Signalsmith Stretch's C++ (clip stretching, #210) at -O0 is many times slower; dev builds and tests optimise it too.
+[profile.dev.package.signalsmith-stretch]
 opt-level = 3

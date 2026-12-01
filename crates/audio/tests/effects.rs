@@ -1,4 +1,4 @@
-use honeydew_audio::{AudioEffect, EffectError, ProcessContext, effect_info};
+use honeydew_audio::{AudioEffect, EffectError, MeterSnapshot, ProcessContext, effect_info};
 
 const CTX: ProcessContext = ProcessContext {
     sample_rate: 48_000.0,
@@ -1332,4 +1332,104 @@ fn filter_spreader_and_multifx_are_unchanged_at_44_1_khz_and_above() {
         [0x3f91_24ed_f425_26bd, 0xe6a9_4b03_7ed8_d400].contains(&hash),
         "unexpected render hash: {hash:016x}"
     );
+}
+
+/// `seconds` of `effect` at 8 kHz in 100-frame blocks of `level` (both channels), the transport playing at 120 BPM
+/// from `*beat`, which it moves on. Returns the output's left channel.
+fn run(
+    effect: &mut AudioEffect,
+    beat: &mut f64,
+    seconds: f32,
+    level: impl Fn(usize) -> f32,
+) -> Vec<f32> {
+    let frames = (seconds * 8_000.0) as usize;
+    let mut out = Vec::with_capacity(frames);
+    for start in (0..frames).step_by(100) {
+        let mut left: Vec<f32> = (start..start + 100).map(&level).collect();
+        let mut right = left.clone();
+        let context = ProcessContext {
+            sample_rate: 8_000.0,
+            start_beat: *beat,
+            ..CTX
+        };
+        effect.process(&mut left, &mut right, context).unwrap();
+        *beat += 100.0 * 2.0 / 8_000.0;
+        out.extend(left);
+    }
+    out
+}
+
+#[test]
+fn an_effect_sleeps_after_4_s_of_silence_and_wakes_on_sound_or_an_edit() {
+    // PR #189: unwatched, an effect whose input and output stay silent for 4 s skips its blocks. The Leveller at +12 dB
+    // on a level of 2e-8 (silence): an awake block scales it, a sleeping one passes it as it came.
+    let mut effect = AudioEffect::new(20, 8_000.0).unwrap();
+    effect.set_parameter(1, 1.0).unwrap();
+    effect.watch(0.0);
+    let mut beat = 0.0;
+    let mut awake = |effect: &mut AudioEffect, seconds: f32, level: f32| {
+        run(effect, &mut beat, seconds, |_| level).last() != Some(&level)
+    };
+    assert!(awake(&mut effect, 3.9, 2e-8), "awake before 4 s");
+    awake(&mut effect, 0.1, 2e-8);
+    assert!(!awake(&mut effect, 1.0, 2e-8), "asleep");
+    awake(&mut effect, 0.05, 0.5);
+    assert!(awake(&mut effect, 0.1, 2e-8), "woken by sound");
+    awake(&mut effect, 4.0, 2e-8);
+    assert!(!awake(&mut effect, 0.1, 2e-8), "asleep again");
+    effect.set_parameter(1, 0.9).unwrap();
+    assert!(awake(&mut effect, 0.1, 2e-8), "woken by an edit");
+    // Watched (a panel shows it), it stays awake.
+    effect.watch(10.0);
+    assert!(awake(&mut effect, 6.0, 2e-8), "watched");
+}
+
+#[test]
+fn a_modulator_on_a_silent_channel_keeps_moving_its_target() {
+    // Review of PR #189: the Modulator's LFO drives another param whatever the audio, so it never sleeps.
+    let mut effect = AudioEffect::new(honeydew_audio::modulator::MODULATOR, 8_000.0).unwrap();
+    effect
+        .set_parameter(honeydew_audio::modulator::SOURCE, 0.5)
+        .unwrap();
+    effect.watch(0.0);
+    let mut beat = 0.0;
+    let offsets: Vec<f32> = (0..12)
+        .map(|_| {
+            run(&mut effect, &mut beat, 0.6, |_| 0.0);
+            effect.modulation()
+        })
+        .collect();
+    let late = &offsets[8..];
+    assert!(late.iter().any(|&o| o != late[0]), "{offsets:?}");
+}
+
+#[test]
+fn half_time_plays_what_it_took_in_however_long_its_output_was_silent() {
+    // A burst at 2 s, played 8 bars at 1/4 speed, comes out at 8 s, after 6 s of silence in and out: an effect sleeps
+    // only once its ring holds nothing it can still play.
+    use honeydew_audio::half_time::{HALF_TIME, LENGTH, SPEED};
+    let mut effect = AudioEffect::new(HALF_TIME, 8_000.0).unwrap();
+    effect.set_parameter(LENGTH, 1.0).unwrap();
+    effect.set_parameter(SPEED, 1.0).unwrap();
+    effect.watch(0.0);
+    let burst = |i: usize| match i {
+        16_000..16_800 => 0.5 * (i as f32 * 0.3).sin(),
+        _ => 0.0,
+    };
+    let out = run(&mut effect, &mut 0.0, 9.0, burst);
+    let late = out[64_000..68_000]
+        .iter()
+        .fold(0.0_f32, |m, s| m.max(s.abs()));
+    assert!(late > 0.1, "{late}");
+}
+
+#[test]
+fn a_meter_under_minus_120_db_is_at_rest() {
+    // PR #189: a tail decaying under 1e-6 no longer keeps the UI repainting at rest.
+    let meter = |v| MeterSnapshot {
+        input_peak: v,
+        ..MeterSnapshot::default()
+    };
+    assert!(!meter(9e-7).lit());
+    assert!(meter(2e-6).lit());
 }

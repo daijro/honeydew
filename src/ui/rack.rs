@@ -1233,6 +1233,9 @@ pub struct RackActions {
     pub builder: Option<i32>,
     /// Issue #68: a Lemon card's full screen button: show the editor of the module with this instance id full screen.
     pub lemon_full: Option<i32>,
+    /// A Honeydew change (#183, #184): a tap on a send row's target name: make the channel with this id current, whose rack the
+    /// open rack then shows.
+    pub open_channel: Option<i32>,
 }
 
 /// A card's panel state, and its module's `CSTM` blob as the state last matched it: a card is seeded from the blob
@@ -1855,7 +1858,8 @@ impl RackPanel {
     /// `Add Send`, then `Disconnected from MASTER` when it applies. A row's toggle and slider are its Enable Send and
     /// Send Level (channel params 0x1000 / 0x2000 + the target's id), live param edits; its swap icon retargets it and
     /// its X removes it, final edits (the routing changes). A removed send's automation lanes stay, inert until a send
-    /// to that channel is back.
+    /// to that channel is back. A Honeydew change (#183, #184): a tap on its target's name opens that channel
+    /// ([`RackActions::open_channel`]), a MIDI send's too.
     #[allow(clippy::too_many_arguments)]
     fn sends(
         &mut self,
@@ -1950,6 +1954,9 @@ impl RackPanel {
                 Align2::CENTER_CENTER,
                 ink,
             );
+            if ui.interact(name, id.with("open"), Sense::click()).clicked() {
+                actions.open_channel = Some(target);
+            }
             if icon_button(ui, cx, id.with("remove"), x, IconId::Close, ink) {
                 remove = Some(i);
             }
@@ -2023,7 +2030,11 @@ impl RackPanel {
             let named = self.targets.iter().find(|t| t.id == target);
             let fallback = || format!("Channel {target}");
             let name_text = named.map_or_else(fallback, |t| t.name.clone());
-            label(name.union(rest), &name_text);
+            let name = name.union(rest);
+            label(name, &name_text);
+            if ui.interact(name, id.with("open"), Sense::click()).clicked() {
+                actions.open_channel = Some(target);
+            }
             if icon_button(ui, cx, id.with("remove"), x, IconId::Close, ink) {
                 remove = Some(i);
             }
@@ -2544,6 +2555,10 @@ impl RackPanel {
             })
         });
         panels::post_feed(ui, id, feed);
+        // Its analysis shows: the engine feeds it a second more (#183, #184: it rests unwatched).
+        if feed.is_some_and(|(_, slab)| !slab.is_empty()) {
+            edits.sent.push((honeydew_audio::analysis::WATCH, 1.0));
+        }
         // A Note Echo's `Stop` is enabled while echoes are pending.
         if module.type_id == NOTE_ECHO {
             let slab = feed.map(|(_, slab)| slab);

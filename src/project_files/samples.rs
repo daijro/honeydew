@@ -1,7 +1,8 @@
 //! The user's samples, for the drum view's sample picker: `Load Sample` in the drum row menu and the `+` add-drum
 //! button.
 //!
-//! - Folders: `My Samples` and `My Recordings`, in the user folder, the one that holds the presets.
+//! - Folders: `My Samples` and `My Recordings`, in the user folder, the one that holds the presets; and every other
+//!   folder of the user folder but its bin (#191).
 //! - File types: `Audio Wave` (`.wav`), `Lossless FLAC Audio` (`.flac`) and `Compressed Audio` (`.mp3`, `.ogg`)
 //!   ([`SAMPLE_EXTS`]). `.m4a` is left out.
 //!
@@ -16,6 +17,7 @@ use super::{
     PRESETS_FOLDER, Pick, ProjectFiles, RACK_EXT, RACKS_FOLDER, SAVE_FILE_FAILED, SF2_EXT, SFZ_EXT,
     SOUNDFONTS_FOLDER, UNKNOWN_TYPE,
 };
+use crate::ui::main_menu::library::RECENTLY_DELETED;
 use crate::ui::main_menu::{SONGS_FOLDER, SongEntry, SongLibrary};
 
 /// The user folders samples come from.
@@ -53,9 +55,27 @@ const NOMEDIA: &str = ".nomedia";
 
 impl ProjectFiles {
     /// The library the sample picker lists: the user folder holds [`SAMPLES_FOLDER`] and [`RECORDINGS_FOLDER`] (even
-    /// before they exist), and each of those its folders and [`SAMPLE_EXTS`] files. Read-only.
+    /// before they exist) and its other folders but the bin, and each of those its folders and [`SAMPLE_EXTS`] files.
+    /// Read-only.
     pub fn sample_library(&self) -> Box<dyn SongLibrary + '_> {
         Box::new(Samples(self))
+    }
+
+    /// The names of the folders right in the user folder `user`: on disk, or the ones this session's copies are in
+    /// (the web). Hidden folders and links are left out.
+    fn user_folders(&self, user: &Path) -> Vec<String> {
+        let names: Vec<String> = if self.copies {
+            let listed = self.user_copies.list(Some(user)).unwrap_or_default();
+            (listed.into_iter().filter(|e| e.is_folder))
+                .map(|e| e.name)
+                .collect()
+        } else {
+            (std::fs::read_dir(user).into_iter().flatten().flatten())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        names.into_iter().filter(|n| !n.starts_with('.')).collect()
     }
 
     /// The pickers that list audio files offer `Import`: where this session keeps the files (the web) or the app's
@@ -310,14 +330,22 @@ impl SongLibrary for Samples<'_> {
         let (Some(dir), Some(user)) = (folder, self.0.user_dir()) else {
             return Ok(Vec::new());
         };
+        // Honeydew change (#188, #191): every folder of the user folder, not only the two sample folders (listed
+        // even before they exist), so that audio copied anywhere in it shows. Not the bin.
         if dir == user {
-            let folder = |name: &str| SongEntry {
-                name: name.into(),
-                path: user.join(name),
+            let mut names = vec![SAMPLES_FOLDER.to_owned(), RECORDINGS_FOLDER.to_owned()];
+            for name in self.0.user_folders(user) {
+                if !names.contains(&name) && name != RECENTLY_DELETED {
+                    names.push(name);
+                }
+            }
+            let folder = |name: String| SongEntry {
+                path: user.join(&name),
+                name,
                 is_folder: true,
                 recency: 0,
             };
-            return Ok(vec![folder(SAMPLES_FOLDER), folder(RECORDINGS_FOLDER)]);
+            return Ok(names.into_iter().map(folder).collect());
         }
         let mut entries = self.0.preset_library(&SAMPLE_EXTS).list(Some(dir))?;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -410,10 +438,11 @@ mod tests {
         for path in audio.iter().chain([&take]).chain(&other) {
             files.keep_user_file(path, b"RIFF".to_vec());
         }
-        // The user folder holds the two sample folders, whatever else is there.
+        // The user folder holds the two sample folders and every other folder there (#191), not its files.
         assert_eq!(
             listed(&files, &user),
             [
+                folder(&user, "My Presets"),
                 folder(&user, RECORDINGS_FOLDER),
                 folder(&user, SAMPLES_FOLDER)
             ]
@@ -504,11 +533,19 @@ mod tests {
         std::fs::create_dir_all(&kicks).unwrap();
         let big = kicks.join("Big.WAV");
         let pad = samples.join("Pad.ogg");
+        // Audio copied into another folder of the user folder (#188, #191); the bin and a hidden folder are no rows.
+        let loops = user.join("Loops");
+        for dir in [&loops, &user.join("Recently Deleted"), &user.join(".cache")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let beat = loops.join("Beat.wav");
         for path in [
             &big,
             &pad,
             &samples.join(".hidden.wav"),
             &samples.join("notes.txt"),
+            &beat,
+            &user.join("Stray.wav"),
         ] {
             std::fs::write(path, b"RIFF").unwrap();
         }
@@ -522,10 +559,12 @@ mod tests {
         assert_eq!(
             listed(&files, &user),
             [
+                folder(&user, "Loops"),
                 folder(&user, RECORDINGS_FOLDER),
                 folder(&user, SAMPLES_FOLDER)
             ]
         );
+        assert_eq!(listed(&files, &loops), [file(&beat)]);
         assert_eq!(
             listed(&files, &samples),
             [folder(&samples, "Kicks"), file(&pad)]

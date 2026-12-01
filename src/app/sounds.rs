@@ -37,15 +37,11 @@ impl HoneydewApp {
             self.download_sounds();
             return;
         }
-        let shipped = install::SHIPPED_RELEASE.trim();
-        let seen = &self.settings.sounds_notice_seen;
-        if !seen.is_empty() && !install::older(seen, shipped) {
-            return;
+        if self.sounds_notice_due() {
+            self.navigate(sounds_start_question(
+                "The sound library is missing.".into(),
+            ));
         }
-        self.settings.sounds_notice_seen = shipped.into();
-        self.navigate(sounds_start_question(
-            "The sound library is missing.".into(),
-        ));
     }
 
     /// After the screens, each frame: the question's answer picks the source and starts the install, then its loading

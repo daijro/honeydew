@@ -451,3 +451,42 @@ fn speed_and_sync_refit_the_clip_to_the_sample_it_plays() {
     assert_eq!(rig.clip_slot().map(|s| s.params[2]), Some(0.75));
     assert_eq!(fitted(&rig), (4.0, 4.0), "Speed +12");
 }
+
+#[test]
+fn a_copied_audio_clip_pastes_into_another_song_with_its_sample() {
+    // A Honeydew change (#208): the clip clipboard outlives a song change. Pasted there, a clip goes on the next track of its kind
+    // from the current one (no track of that song is the one it was copied from), and an audio clip brings its sample.
+    let mut rig = audio_rig();
+    let wav = crate::sample_cache::tests::wav(&[0; 4_410]);
+    (rig.app.files).keep_user_file(Path::new("My Samples/Hit.wav"), wav);
+    let path = ContentPath::Shorthand {
+        root: ContentRoot::User,
+        relative: "My Samples/Hit.wav".into(),
+    };
+    let slot = SamplerSlot {
+        file: crate::song::SlotFileState {
+            path: Some(path.clone()),
+            ..Default::default()
+        },
+        ..SamplerSlot::default()
+    };
+    rig.app.song.channels[1].lanes[0].clips[0].file.sample = Some(Box::new(slot));
+    rig.app.song_edited(SongEdit::Final, 0);
+    rig.click(pos2(48.0 + 38.4, header(1).y));
+    rig.frame(key_tap(egui::Key::C, egui::Modifiers::COMMAND));
+    // Another song, with a synth first (current at the load) and an Audio Clip channel under it.
+    let mut song = crate::song::Song::default();
+    song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+    song.add_channel(ChannelKind::AudioClip);
+    rig.app.song = song;
+    rig.app.song_replaced(&rig.ctx);
+    rig.frame(vec![]);
+    assert_eq!(rig.app.selected_channel, 1);
+    rig.frame(key_tap(egui::Key::V, egui::Modifiers::COMMAND));
+    assert!(rig.app.song.channels[1].lanes[0].clips.is_empty());
+    let clips = &rig.app.song.channels[2].lanes[0].clips;
+    assert_eq!(clips.len(), 1, "on the audio track");
+    let slot = clips[0].file.sample.as_deref().expect("its sample");
+    assert_eq!(slot.file.path.as_ref(), Some(&path));
+    assert!(rig.app.audio.samples.slot(slot).is_some(), "decoded");
+}

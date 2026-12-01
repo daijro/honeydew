@@ -39,3 +39,26 @@ fn a_start_opens_the_song_saved_before_the_last_exit_again() {
     app.restore_last_song(&ctx);
     assert_eq!(app.song.channels.len(), 1, "the new song");
 }
+
+#[test]
+fn a_start_opens_its_last_song_behind_a_loading_screen() {
+    // #187: the start's first frame shows the loading screen, the song not opened yet; the next opens it, and the screen
+    // goes.
+    let user = Temp::new("last-song-screen");
+    let beat = user.0.join(SONGS_FOLDER).join("Beat.flm");
+    put(&beat, &synthetic_file(1, FORMAT_VERSION, ""));
+    let spy = Spy::default();
+    let mut rig = Rig::new();
+    rig.app = start(&spy, &user.0);
+    rig.app.settings.last_song = beat.to_string_lossy().into_owned();
+    rig.app.begin_start(false);
+    rig.frame(vec![]);
+    let screen = Overlay::Busy {
+        title: "Loading...".into(),
+    };
+    assert_eq!(rig.overlays(), std::slice::from_ref(&screen));
+    assert_ne!(rig.app.song.title, "Beat");
+    rig.frame(vec![]);
+    assert_eq!(rig.app.song.title, "Beat");
+    assert!(!rig.overlays().contains(&screen));
+}

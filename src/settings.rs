@@ -61,7 +61,12 @@ pub fn migrate_legacy_keys(storage: &mut dyn eframe::Storage) {
 /// driver modes `Standard` and `Multitrack` instead.
 #[cfg(desktop)]
 pub const SOUND_MODES: [(u8, &str); 2] = [(0, "STANDARD"), (1, "MULTITRACK")];
-#[cfg(not(desktop))]
+/// Honeydew change (0.5.6): Android's are its output's performance mode
+/// (`honeydew_audio::device::set_low_latency`), at FL Studio Mobile's SAFE and FAST ids. STABLE, the default, is AAudio's normal
+/// mode, as 0.5.3; LOW LATENCY is 0.5.4's low-latency mode.
+#[cfg(target_os = "android")]
+pub const SOUND_MODES: [(u8, &str); 2] = [(0, "STABLE"), (1, "LOW LATENCY")];
+#[cfg(not(any(desktop, target_os = "android")))]
 pub const SOUND_MODES: [(u8, &str); 1] = [(3, "NATIVE")];
 
 /// Buffer-size slider positions. Zero keeps the audio device's native/default buffer;
@@ -124,14 +129,10 @@ pub fn save_mcp_token(_token: &str) -> std::io::Result<()> {
     Err(std::io::Error::other("MCP token storage is desktop-only"))
 }
 
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "android"))]
 const DEFAULT_SOUND_MODE: u8 = 0;
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, target_os = "android")))]
 const DEFAULT_SOUND_MODE: u8 = 3;
-
-fn default_true() -> bool {
-    true
-}
 
 /// Every SETTINGS value the app keeps. For the defaults see [`Settings::default`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,7 +147,9 @@ pub struct Settings {
     /// Android. Our own key: the older `multithreaded` moves here once, off on Android ([`migrate_keys`]).
     #[serde(rename = "multiCore")]
     pub multi_core: bool,
-    #[serde(default = "default_true")]
+    /// `Play notes that started earlier` (PR #199, a Honeydew deviation, off by default as FL Studio Mobile never
+    /// starts a note mid-way): a re-sync (Play, a seek, a loop wrap) starts the notes that cover the playhead.
+    #[serde(rename = "playTruncatedNotes")]
     pub play_truncated_notes: bool,
     #[serde(rename = "mcpEnabled")]
     pub mcp_enabled: bool,
@@ -273,8 +276,9 @@ pub struct Settings {
     /// (`plugins::scan::default_folders`). Desktop only.
     #[serde(rename = "pluginFolders")]
     pub plugin_folders: Vec<String>,
-    /// The shipped sound release (`sounds/release.txt`) the desktop's missing-sounds question was last shown for (our
-    /// own key), "" before any: it shows again only for a newer one (`app/sounds.rs`).
+    /// The shipped sound release (`sounds/release.txt`) the desktop's missing-sounds question, or Android's download
+    /// question (#190), was last shown for (our own key), "" before any: it shows again only for a newer one
+    /// (`app/sounds.rs`, `app/updates.rs`). Android's `Remove` sets it too.
     #[serde(rename = "soundsNoticeSeen")]
     pub sounds_notice_seen: String,
     /// The automation editor's value snap (our own key): on, and its grid; on with `Rows` by default.
@@ -394,7 +398,7 @@ impl Default for Settings {
         Self {
             midi_device: ANY.to_owned(),
             multi_core: false,
-            play_truncated_notes: true,
+            play_truncated_notes: false,
             mcp_enabled: false,
             mcp_port: MCP_DEFAULT_PORT,
             mcp_token: String::new(),
@@ -648,6 +652,11 @@ fn migrate_keys(fields: &mut Map<String, Value>, android: bool) {
         let kept = on == Value::Bool(true) && !android;
         fields.insert("multiCore".into(), kept.into());
     }
+    // A Honeydew change (0.5.6): Android's only sound mode before, NATIVE (3), ran 0.5.4's low-latency output. It loads as STABLE
+    // (0) once: neither of the new modes stores 3.
+    if android && fields.get("soundModeAndr").and_then(Value::as_u64) == Some(3) {
+        fields.insert("soundModeAndr".into(), 0.into());
+    }
 }
 
 /// The key a settings store answers (with anything) while its last flush failed: what it could not write waits in
@@ -849,6 +858,7 @@ mod tests {
         Settings {
             midi_device: "Keys 49".into(),
             multi_core: !d.multi_core,
+            play_truncated_notes: !d.play_truncated_notes,
             mcp_enabled: !d.mcp_enabled,
             mcp_port: 57999,
             mcp_token: String::new(),
@@ -1039,6 +1049,24 @@ mod tests {
         assert_eq!(s.multi_core, !cfg!(target_os = "android"));
     }
 
+    /// A Honeydew change (0.5.6): every Android install kept NATIVE (3), 0.5.4's low-latency output; it loads as STABLE (0) once.
+    /// LOW LATENCY (1), chosen since, stays.
+    #[test]
+    fn an_android_sound_mode_moves_to_stable_once() {
+        for (json, android, want) in [
+            (r#"{"soundModeAndr": 3}"#, true, Some(0)),
+            (r#"{"soundModeAndr": 1}"#, true, Some(1)),
+            (r#"{"soundModeAndr": 0}"#, true, Some(0)),
+            (r#"{"soundModeAndr": 1}"#, false, Some(1)),
+            ("{}", true, None),
+        ] {
+            let mut fields: Map<String, Value> = serde_json::from_str(json).unwrap();
+            migrate_keys(&mut fields, android);
+            let got = fields.get("soundModeAndr").and_then(Value::as_u64);
+            assert_eq!(got, want, "{json} on Android {android}");
+        }
+    }
+
     #[test]
     fn missing_fields_are_defaults_and_unknown_ones_are_ignored() {
         let s = Settings::load(&stored(r#"{"middlec4": true, "someday": 7}"#));
@@ -1189,6 +1217,7 @@ mod tests {
                 "pianoRollPanSnap",
                 "pianoRollVelocitySnap",
                 "pickerKeys",
+                "playTruncatedNotes",
                 "pluginFolders",
                 "preferredKbdSizeCells",
                 "projectVersionSizeLimit",

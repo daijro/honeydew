@@ -696,7 +696,11 @@ fn copy_fills_the_clipboard_and_delete_removes_the_selection_in_one_edit() {
     rig.tap(copy);
     assert_eq!(clipboard(&rig.ctx), [(2.0, 32767.0 / 65534.0, LINE)]);
     assert_eq!((rig.points(), rig.edits), (pts.to_vec(), 0));
-    let delete = rig.text_at("Delete").expect("Delete stays");
+    // A Honeydew change (0.5.6): Copy deselects, which closes the row (the host flashes `Copied`).
+    assert_eq!(rig.selected(), [false; 3]);
+    assert_eq!(rig.text_at("Copy"), None);
+    rig.tap(touch(pts[1]));
+    let delete = rig.text_at("Delete").expect("Delete");
     rig.tap(delete);
     assert_eq!(rig.points(), [pts[0], pts[2]]);
     assert_eq!((rig.selected(), rig.edits), (vec![false; 2], 1));
