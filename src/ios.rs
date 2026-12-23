@@ -56,8 +56,10 @@ const INTERRUPTION_BEGAN: usize = 1;
 /// `AVAudioSessionRouteChangeReason`: a device came or went (headphones, a USB interface).
 const NEW_DEVICE: usize = 1;
 const OLD_DEVICE_GONE: usize = 2;
-/// The output buffer asked for: about 256 frames at 48 kHz.
-const IO_BUFFER_SECS: f64 = 0.005;
+/// The output buffer asked for: about 512 frames at 48 kHz. 256 frames (5 ms) woke the audio
+/// callback ~200 times a second for the app's whole life, playing or not, and heated the phone;
+/// 512 halves those wake-ups and still keeps monitoring latency near 11 ms.
+const IO_BUFFER_SECS: f64 = 512.0 / 48_000.0;
 /// The `NSError **` the session's setters take: their `BOOL` says whether they worked.
 const NO_ERROR: *mut *mut AnyObject = std::ptr::null_mut();
 
